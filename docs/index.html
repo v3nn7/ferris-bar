@@ -218,7 +218,7 @@
       <h1 data-en="Windows 11 desktop,<br>using <span class='grad'>4.3 MB</span> of RAM." data-pl="Pulpit Windows 11,<br>który bierze <span class='grad'>4.3 MB</span> RAM.">Windows 11 desktop,<br>using <span class="grad">4.3 MB</span> of RAM.</h1>
       <p class="sub" data-en="Replace explorer.exe, File Explorer, Settings, Task Manager, Start Menu, Clipboard, and Screenshots with ultra-fast native Win32 binaries built with fat LTO." data-pl="Podmień explorer.exe, Eksplorator, Ustawienia, Menedżer zadań, Menu Start, Schowek i Zrzuty ekranu na ultra-szybkie natywne binarki Win32 z fat LTO.">Replace explorer.exe, File Explorer, Settings, Task Manager, Start Menu, Clipboard, and Screenshots with ultra-fast native Win32 binaries built with fat LTO.</p>
       <div class="cta">
-        <a class="btn btn-primary" href="https://github.com/v3nn7/ferris-bar/releases" data-en="Download NSIS Installer (1.75 MB)" data-pl="Pobierz instalator NSIS (1.75 MB)">Download NSIS Installer (1.75 MB)</a>
+        <a class="btn btn-primary" id="dlBtn" href="https://github.com/v3nn7/ferris-bar/releases/latest/download/FerrisShell-Setup-3.0.0.exe" data-en="Download NSIS Installer (1.75 MB)" data-pl="Pobierz instalator NSIS (1.75 MB)">Download NSIS Installer (1.75 MB)</a>
         <a class="btn btn-ghost" href="https://github.com/v3nn7/ferris-bar" data-en="Star on GitHub" data-pl="Zobacz kod na GitHubie">Star on GitHub</a>
       </div>
     </header>
@@ -353,6 +353,21 @@
       b.textContent = 'Copied!';
       setTimeout(() => b.textContent = 'Copy', 1400);
     });
+
+    // Auto-resolve direct latest release .exe download URL (no GitHub browsing needed)
+    fetch('https://api.github.com/repos/v3nn7/ferris-bar/releases/latest')
+      .then(r => r.ok ? r.json() : null)
+      .then(rel => {
+        const asset = rel && rel.assets && rel.assets.find(a => a.name && a.name.endsWith('.exe'));
+        if (!asset) return;
+        const btn = document.getElementById('dlBtn');
+        btn.href = asset.browser_download_url;
+        const mb = (asset.size / (1024 * 1024)).toFixed(2);
+        const tag = rel.tag_name || 'latest';
+        btn.dataset.en = `Download ${tag} (${mb} MB)`;
+        btn.dataset.pl = `Pobierz ${tag} (${mb} MB)`;
+        btn.textContent = btn.dataset[document.documentElement.lang === 'pl' ? 'pl' : 'en'];
+      }).catch(() => {});
 
     // Screenshot lightbox
     const lb = document.getElementById('lightbox');
