@@ -350,6 +350,21 @@ pub fn make_unique_folder_name(parent: &Path, base: &str) -> String {
     format!("{base} (new)")
 }
 
+pub fn validate_rename_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("Nazwa nie może być pusta".to_string());
+    }
+    if name == "." || name == ".." {
+        return Err("Nieprawidłowa nazwa".to_string());
+    }
+    const INVALID: [char; 9] = ['/', '\\', ':', '*', '?', '"', '<', '>', '|'];
+    if let Some(bad) = name.chars().find(|c| INVALID.contains(c)) {
+        return Err(format!("Nazwa zawiera niedozwolony znak: '{bad}'"));
+    }
+    Ok(name.to_string())
+}
+
 fn read_directory(path: &Path) -> Result<Vec<DirEntryItem>, String> {
     let rd = fs::read_dir(path).map_err(|e| format!("Nie można otworzyć katalogu: {e}"))?;
     let mut items = Vec::new();
@@ -465,6 +480,7 @@ type HPEN = usize;
 type HGDIOBJ = usize;
 type HCURSOR = usize;
 type HICON = usize;
+type HMENU = usize;
 type HINSTANCE = usize;
 type HMODULE = usize;
 type HANDLE = usize;
@@ -568,6 +584,7 @@ const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
+const WM_RBUTTONDOWN: u32 = 0x0204;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_DPICHANGED: u32 = 0x02E0;
 
@@ -592,6 +609,7 @@ const VK_UP: usize = 0x26;
 const VK_RIGHT: usize = 0x27;
 const VK_DOWN: usize = 0x28;
 const VK_DELETE: usize = 0x2E;
+const VK_F2: usize = 0x71;
 const VK_F5: usize = 0x74;
 const VK_A: usize = 0x41;
 const VK_C: usize = 0x43;
@@ -629,6 +647,22 @@ const SM_CXSCREEN: i32 = 0;
 const SM_CYSCREEN: i32 = 1;
 
 const HTCLIENT: isize = 1;
+
+const MF_STRING: u32 = 0x0000_0000;
+const MF_SEPARATOR: u32 = 0x0000_0800;
+const TPM_RIGHTBUTTON: u32 = 0x0002;
+const TPM_RETURNCMD: u32 = 0x0100;
+
+const MB_YESNO: u32 = 0x0000_0004;
+const MB_ICONWARNING: u32 = 0x0000_0030;
+const IDYES: i32 = 6;
+
+const CMD_OPEN: usize = 1001;
+const CMD_RENAME: usize = 1002;
+const CMD_DELETE: usize = 1003;
+const CMD_COPY_PATH: usize = 1004;
+const CMD_NEW_FOLDER: usize = 1005;
+const CMD_REFRESH: usize = 1006;
 
 const DI_NORMAL: u32 = 0x0003;
 const SHGFI_ICON: u32 = 0x0000_0100;
@@ -714,6 +748,20 @@ extern "system" {
         diFlags: u32,
     ) -> i32;
     fn DestroyIcon(hIcon: HICON) -> i32;
+    fn CreatePopupMenu() -> HMENU;
+    fn AppendMenuW(hMenu: HMENU, uFlags: u32, uIDNewItem: usize, lpNewItem: *const u16) -> i32;
+    fn TrackPopupMenu(
+        hMenu: HMENU,
+        uFlags: u32,
+        x: i32,
+        y: i32,
+        nReserved: i32,
+        hWnd: HWND,
+        prcRect: *const RECT,
+    ) -> i32;
+    fn DestroyMenu(hMenu: HMENU) -> i32;
+    fn GetCursorPos(lpPoint: *mut POINT) -> i32;
+    fn MessageBoxW(hWnd: HWND, lpText: *const u16, lpCaption: *const u16, uType: u32) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -965,6 +1013,7 @@ enum Focus {
     PathEdit,
     Search,
     BottomInput,
+    Rename,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -986,6 +1035,10 @@ enum Hit {
     NewFolderBtn,
     ConfirmBtn,
     CancelBtn,
+    RenameCard,
+    RenameInput,
+    RenameConfirmBtn,
+    RenameCancelBtn,
 }
 
 struct Layout {
@@ -1012,6 +1065,10 @@ struct Layout {
     bottom_input: RECT,
     confirm_btn: RECT,
     cancel_btn: RECT,
+    rename_card: RECT,
+    rename_input: RECT,
+    rename_ok_btn: RECT,
+    rename_cancel_btn: RECT,
     crumbs: Vec<(RECT, PathBuf)>,
     row_h: i32,
     toolbar_h: i32,
@@ -1041,6 +1098,9 @@ struct App {
     search: TextInput,
     path_input: TextInput,
     bottom_input: TextInput,
+    rename_input: TextInput,
+    renaming: Option<(PathBuf, String, bool)>, // (orig_path, orig_name, is_dir)
+    rename_error: Option<String>,
     focus: Focus,
     hover: Hit,
     status_msg: Option<(String, bool)>, // (msg, is_error)
@@ -1090,6 +1150,9 @@ impl App {
             search: TextInput::default(),
             path_input: TextInput::default(),
             bottom_input,
+            rename_input: TextInput::default(),
+            renaming: None,
+            rename_error: None,
             focus: Focus::List,
             hover: Hit::None,
             status_msg: None,
@@ -1133,6 +1196,10 @@ impl App {
                 bottom_input: RECT::default(),
                 confirm_btn: RECT::default(),
                 cancel_btn: RECT::default(),
+                rename_card: RECT::default(),
+                rename_input: RECT::default(),
+                rename_ok_btn: RECT::default(),
+                rename_cancel_btn: RECT::default(),
                 crumbs: Vec::new(),
                 row_h: 28,
                 toolbar_h: 48,
@@ -1286,6 +1353,162 @@ impl App {
             Err(e) => {
                 self.status_msg = Some((format!("Błąd tworzenia folderu: {e}"), true));
             }
+        }
+    }
+
+    fn start_rename(&mut self) {
+        let Some(ent) = self.selected_entry().cloned() else { return };
+        self.rename_input.set(ent.name.clone());
+        self.rename_input.sel_all = true;
+        self.renaming = Some((ent.path, ent.name, ent.is_dir));
+        self.rename_error = None;
+        self.focus = Focus::Rename;
+    }
+
+    fn cancel_rename(&mut self) {
+        self.renaming = None;
+        self.rename_error = None;
+        self.focus = Focus::List;
+    }
+
+    fn commit_rename(&mut self) {
+        let Some((old_path, old_name, _is_dir)) = self.renaming.clone() else {
+            self.cancel_rename();
+            return;
+        };
+        let new_name = match validate_rename_name(&self.rename_input.text) {
+            Ok(n) => n,
+            Err(err) => {
+                self.rename_error = Some(err.clone());
+                self.status_msg = Some((err, true));
+                return;
+            }
+        };
+        if new_name == old_name {
+            self.cancel_rename();
+            return;
+        }
+        let parent = old_path.parent().unwrap_or(&self.current_dir);
+        let new_path = parent.join(&new_name);
+        match fs::rename(&old_path, &new_path) {
+            Ok(()) => {
+                self.renaming = None;
+                self.rename_error = None;
+                self.focus = Focus::List;
+                self.reload_dir(false);
+                if let Some(pos) = self.visible.iter().position(|&idx| self.entries[idx].name == new_name) {
+                    self.selected = Some(pos);
+                    self.ensure_selected_visible();
+                }
+                self.sync_bottom_to_selection();
+                self.status_msg = Some((format!("Zmieniono nazwę na: {new_name}"), false));
+            }
+            Err(e) => {
+                let msg = format!("Błąd zmiany nazwy: {e}");
+                self.rename_error = Some(msg.clone());
+                self.status_msg = Some((msg, true));
+            }
+        }
+    }
+
+    fn delete_selected(&mut self, hwnd: HWND) {
+        let Some(ent) = self.selected_entry().cloned() else { return };
+        let msg = if ent.is_dir {
+            format!("Czy na pewno chcesz trwale usunąć folder „{}” wraz z całą zawartością?", ent.name)
+        } else {
+            format!("Czy na pewno chcesz trwale usunąć plik „{}”?", ent.name)
+        };
+        let title_w = to_wide("Potwierdź usunięcie");
+        let msg_w = to_wide(&msg);
+        let res = unsafe {
+            MessageBoxW(hwnd, msg_w.as_ptr(), title_w.as_ptr(), MB_YESNO | MB_ICONWARNING)
+        };
+        if res != IDYES {
+            return;
+        }
+        let del_res = if ent.is_dir {
+            fs::remove_dir_all(&ent.path)
+        } else {
+            fs::remove_file(&ent.path)
+        };
+        match del_res {
+            Ok(()) => {
+                self.reload_dir(false);
+                self.sync_bottom_to_selection();
+                self.status_msg = Some((format!("Usunięto: {}", ent.name), false));
+            }
+            Err(e) => {
+                self.status_msg = Some((format!("Błąd usuwania: {e}"), true));
+            }
+        }
+    }
+
+    fn open_selected(&mut self, hwnd: HWND) {
+        let Some(ent) = self.selected_entry().cloned() else { return };
+        if ent.is_dir {
+            self.navigate_to(ent.path, true);
+        } else if self.cfg.mode == Mode::File {
+            let final_path = fs::canonicalize(&ent.path).map(strip_verbatim).unwrap_or(ent.path);
+            self.result = Some(final_path);
+            self.exited = true;
+            unsafe { DestroyWindow(hwnd) };
+        }
+    }
+
+    fn copy_selected_path(&mut self, hwnd: HWND) {
+        let Some(ent) = self.selected_entry() else { return };
+        let path_str = ent.path.to_string_lossy().to_string();
+        set_clipboard_text(hwnd, &path_str);
+        self.status_msg = Some(("Skopiowano ścieżkę do schowka".to_string(), false));
+    }
+
+    fn show_context_menu(&mut self, hwnd: HWND, on_row: bool) {
+        let cmd = unsafe {
+            let menu = CreatePopupMenu();
+            if menu == 0 {
+                return;
+            }
+            if on_row {
+                let s_open = to_wide("Otwórz");
+                let s_rename = to_wide("Zmień nazwę (F2)");
+                let s_delete = to_wide("Usuń (Del)");
+                let s_copy = to_wide("Kopiuj ścieżkę");
+                let s_new = to_wide("Nowy folder");
+                AppendMenuW(menu, MF_STRING, CMD_OPEN, s_open.as_ptr());
+                AppendMenuW(menu, MF_STRING, CMD_RENAME, s_rename.as_ptr());
+                AppendMenuW(menu, MF_STRING, CMD_DELETE, s_delete.as_ptr());
+                AppendMenuW(menu, MF_STRING, CMD_COPY_PATH, s_copy.as_ptr());
+                AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+                AppendMenuW(menu, MF_STRING, CMD_NEW_FOLDER, s_new.as_ptr());
+            } else {
+                let s_new = to_wide("Nowy folder");
+                let s_refresh = to_wide("Odśwież");
+                AppendMenuW(menu, MF_STRING, CMD_NEW_FOLDER, s_new.as_ptr());
+                AppendMenuW(menu, MF_STRING, CMD_REFRESH, s_refresh.as_ptr());
+            }
+            let mut pt = POINT::default();
+            GetCursorPos(&mut pt);
+            let picked = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                0,
+                hwnd,
+                std::ptr::null(),
+            ) as usize;
+            DestroyMenu(menu);
+            picked
+        };
+
+        match cmd {
+            CMD_OPEN => self.open_selected(hwnd),
+            CMD_RENAME => self.start_rename(),
+            CMD_DELETE => self.delete_selected(hwnd),
+            CMD_COPY_PATH => self.copy_selected_path(hwnd),
+            CMD_NEW_FOLDER => self.create_new_folder(),
+            CMD_REFRESH => self.reload_dir(false),
+            _ => {}
         }
     }
 
@@ -1488,6 +1711,18 @@ impl App {
         let bottom_label = RECT::new(new_folder_btn.right + s(14), b_btn_y, new_folder_btn.right + s(14) + lbl_w, b_btn_y + b_btn_h);
         let bottom_input = RECT::new(bottom_label.right + s(4), b_btn_y, confirm_btn.left - s(14), b_btn_y + b_btn_h);
 
+        // Inline dark rename overlay card centered in rows_area
+        let card_w = s(420).min((rows_area.width() - s(24)).max(s(220)));
+        let card_h = s(128);
+        let card_l = rows_area.left + (rows_area.width() - card_w) / 2;
+        let card_t = rows_area.top + ((rows_area.height() - card_h) / 2).max(s(12));
+        let rename_card = RECT::new(card_l, card_t, card_l + card_w, card_t + card_h);
+        let rename_input = RECT::new(card_l + s(16), card_t + s(40), card_l + card_w - s(16), card_t + s(70));
+        let rbtn_h = s(28);
+        let rbtn_y = card_t + card_h - s(14) - rbtn_h;
+        let rename_cancel_btn = RECT::new(card_l + card_w - s(16) - s(80), rbtn_y, card_l + card_w - s(16), rbtn_y + rbtn_h);
+        let rename_ok_btn = RECT::new(rename_cancel_btn.left - s(8) - s(84), rbtn_y, rename_cancel_btn.left - s(8), rbtn_y + rbtn_h);
+
         // Compute breadcrumb segments
         let mut crumbs = Vec::new();
         let segs = split_breadcrumbs(&self.current_dir);
@@ -1540,6 +1775,10 @@ impl App {
             bottom_input,
             confirm_btn,
             cancel_btn,
+            rename_card,
+            rename_input,
+            rename_ok_btn,
+            rename_cancel_btn,
             crumbs,
             row_h,
             toolbar_h,
@@ -1550,6 +1789,13 @@ impl App {
 
     fn hit_test(&self, x: i32, y: i32) -> Hit {
         let l = &self.layout;
+        if self.focus == Focus::Rename {
+            if l.rename_ok_btn.contains(x, y) { return Hit::RenameConfirmBtn; }
+            if l.rename_cancel_btn.contains(x, y) { return Hit::RenameCancelBtn; }
+            if l.rename_input.contains(x, y) { return Hit::RenameInput; }
+            if l.rename_card.contains(x, y) { return Hit::RenameCard; }
+            return Hit::None;
+        }
         if l.back_btn.contains(x, y) { return Hit::Back; }
         if l.fwd_btn.contains(x, y) { return Hit::Forward; }
         if l.up_btn.contains(x, y) { return Hit::Up; }
@@ -1924,6 +2170,55 @@ impl App {
         );
         unsafe { SelectObject(hdc, self.font_small) };
         draw_text(hdc, l.cancel_btn, "Anuluj", COL_TEXT_PRI, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        // Inline dark rename overlay prompt
+        if self.focus == Focus::Rename {
+            let c = l.rename_card;
+            draw_round_box(hdc, c, COL_BG_PANEL, COL_ACCENT, self.s(8));
+            unsafe { SelectObject(hdc, self.font_bold) };
+            let title = match self.renaming.as_ref().map(|(_, _, is_dir)| *is_dir) {
+                Some(true) => "Zmień nazwę folderu",
+                _ => "Zmień nazwę pliku",
+            };
+            draw_text(
+                hdc,
+                RECT::new(c.left + self.s(16), c.top + self.s(10), c.right - self.s(16), c.top + self.s(32)),
+                title,
+                COL_TEXT_PRI,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            draw_round_box(hdc, l.rename_input, COL_BG_INPUT, COL_ACCENT, self.s(6));
+            draw_text_input(
+                hdc,
+                l.rename_input,
+                &self.rename_input,
+                self.font_ui,
+                COL_TEXT_PRI,
+                true,
+                self.s(8),
+                "Nowa nazwa...",
+            );
+            unsafe { SelectObject(hdc, self.font_small) };
+            let hint_r = RECT::new(c.left + self.s(16), l.rename_ok_btn.top, l.rename_ok_btn.left - self.s(8), l.rename_ok_btn.bottom);
+            if let Some(ref err) = self.rename_error {
+                draw_text(hdc, hint_r, err, COL_ERROR, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            } else {
+                draw_text(hdc, hint_r, "Enter — zapisz  •  Esc — anuluj", COL_TEXT_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            }
+            let ok_col = if self.hover == Hit::RenameConfirmBtn { COL_ACCENT_HOV } else { COL_ACCENT };
+            draw_round_box(hdc, l.rename_ok_btn, ok_col, ok_col, self.s(6));
+            unsafe { SelectObject(hdc, self.font_bold) };
+            draw_text(hdc, l.rename_ok_btn, "Zapisz", 0xFFFFFF, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            draw_round_box(
+                hdc,
+                l.rename_cancel_btn,
+                if self.hover == Hit::RenameCancelBtn { COL_BG_HOVER } else { COL_BG_HEADER },
+                COL_BORDER_HI,
+                self.s(6),
+            );
+            unsafe { SelectObject(hdc, self.font_small) };
+            draw_text(hdc, l.rename_cancel_btn, "Anuluj", COL_TEXT_PRI, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
     }
 }
 
@@ -2227,6 +2522,7 @@ fn active_input_mut(app: &mut App) -> Option<&mut TextInput> {
         Focus::PathEdit => Some(&mut app.path_input),
         Focus::Search => Some(&mut app.search),
         Focus::BottomInput => Some(&mut app.bottom_input),
+        Focus::Rename => Some(&mut app.rename_input),
         Focus::List => None,
     }
 }
@@ -2283,11 +2579,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
         WM_SETCURSOR => {
             if (lparam & 0xFFFF) as isize == HTCLIENT {
                 let cur_id = match app.hover {
-                    Hit::SearchBox | Hit::BottomInput => IDC_IBEAM,
+                    Hit::SearchBox | Hit::BottomInput | Hit::RenameInput => IDC_IBEAM,
                     Hit::BreadcrumbBar if app.focus == Focus::PathEdit => IDC_IBEAM,
                     Hit::Back | Hit::Forward | Hit::Up | Hit::SearchClear
                     | Hit::BreadcrumbSeg(_) | Hit::SidebarItem(_) | Hit::ColHeader(_)
-                    | Hit::NewFolderBtn | Hit::ConfirmBtn | Hit::CancelBtn => IDC_HAND,
+                    | Hit::NewFolderBtn | Hit::ConfirmBtn | Hit::CancelBtn
+                    | Hit::RenameConfirmBtn | Hit::RenameCancelBtn => IDC_HAND,
                     _ => IDC_ARROW,
                 };
                 let c = LoadCursorW(0, cur_id as *const u16);
@@ -2386,8 +2683,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                     app.cancel(hwnd);
                     return 0;
                 }
+                Hit::RenameCard | Hit::RenameInput => {
+                    app.focus = Focus::Rename;
+                }
+                Hit::RenameConfirmBtn => {
+                    app.commit_rename();
+                }
+                Hit::RenameCancelBtn => {
+                    app.cancel_rename();
+                }
                 Hit::None => {
-                    app.focus = Focus::List;
+                    if app.focus == Focus::Rename {
+                        app.cancel_rename();
+                    } else {
+                        app.focus = Focus::List;
+                    }
                 }
             }
             request_repaint(hwnd);
@@ -2398,6 +2708,34 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                 app.dragging_scroll = false;
                 ReleaseCapture();
                 request_repaint(hwnd);
+            }
+            0
+        }
+        WM_RBUTTONDOWN => {
+            if app.focus == Focus::Rename {
+                return 0;
+            }
+            let x = get_x_lparam(lparam);
+            let y = get_y_lparam(lparam);
+            let hit = app.hit_test(x, y);
+            match hit {
+                Hit::Row(vis_idx) => {
+                    app.focus = Focus::List;
+                    app.selected = Some(vis_idx);
+                    app.sync_bottom_to_selection();
+                    request_repaint(hwnd);
+                    UpdateWindow(hwnd);
+                    app.show_context_menu(hwnd, true);
+                    request_repaint(hwnd);
+                }
+                _ if app.layout.rows_area.contains(x, y) => {
+                    app.focus = Focus::List;
+                    request_repaint(hwnd);
+                    UpdateWindow(hwnd);
+                    app.show_context_menu(hwnd, false);
+                    request_repaint(hwnd);
+                }
+                _ => {}
             }
             0
         }
@@ -2439,6 +2777,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
 
             // Global shortcuts
             if wparam == VK_ESCAPE {
+                if app.focus == Focus::Rename {
+                    app.cancel_rename();
+                    request_repaint(hwnd);
+                    return 0;
+                }
                 if app.focus == Focus::PathEdit {
                     app.focus = Focus::List;
                     request_repaint(hwnd);
@@ -2451,6 +2794,33 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                     return 0;
                 }
                 app.cancel(hwnd);
+                return 0;
+            }
+            if app.focus == Focus::Rename {
+                // Keep all shortcuts isolated while renaming.
+                if ctrl && wparam == VK_A {
+                    app.rename_input.sel_all = true;
+                } else if ctrl && wparam == VK_C {
+                    let txt = app.rename_input.text.clone();
+                    set_clipboard_text(hwnd, &txt);
+                } else if ctrl && wparam == VK_V {
+                    if let Some(clip) = get_clipboard_text(hwnd) {
+                        app.rename_input.insert_str(&clip);
+                        app.rename_error = None;
+                    }
+                } else {
+                    match wparam {
+                        VK_BACK => { app.rename_input.backspace(); app.rename_error = None; }
+                        VK_DELETE => { app.rename_input.delete(); app.rename_error = None; }
+                        VK_LEFT => app.rename_input.left(),
+                        VK_RIGHT => app.rename_input.right(),
+                        VK_HOME => app.rename_input.home(),
+                        VK_END => app.rename_input.end(),
+                        VK_RETURN => app.commit_rename(),
+                        _ => {}
+                    }
+                }
+                request_repaint(hwnd);
                 return 0;
             }
             if wparam == VK_F5 {
@@ -2476,6 +2846,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                     Focus::BottomInput => Focus::Search,
                     Focus::Search => Focus::PathEdit,
                     Focus::PathEdit => Focus::List,
+                    Focus::Rename => Focus::Rename,
                 };
                 request_repaint(hwnd);
                 return 0;
@@ -2522,7 +2893,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                                 Focus::Search => {
                                     app.focus = Focus::List;
                                 }
-                                Focus::List => {}
+                                Focus::List | Focus::Rename => {}
                             }
                         }
                         _ => {}
@@ -2589,6 +2960,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                 VK_BACK => {
                     app.go_up();
                 }
+                VK_F2 => {
+                    app.start_rename();
+                }
+                VK_DELETE => {
+                    app.delete_selected(hwnd);
+                }
                 VK_RETURN => {
                     if let Some(ent) = app.selected_entry().cloned() {
                         if ent.is_dir {
@@ -2620,6 +2997,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
                         }
                         if app.focus == Focus::Search {
                             app.apply_filter();
+                        } else if app.focus == Focus::Rename {
+                            app.rename_error = None;
                         }
                         request_repaint(hwnd);
                     }
@@ -2874,5 +3253,21 @@ mod tests {
         assert_eq!(format_datetime(0), "");
         // 2024-02-29 12:34:00 UTC (leap day)
         assert_eq!(format_datetime(1_709_210_040), "2024-02-29 12:34");
+    }
+
+    #[test]
+    fn rename_validation_rejects_empty_and_invalid_chars() {
+        assert_eq!(validate_rename_name("  nowa_nazwa.txt  ").unwrap(), "nowa_nazwa.txt");
+        assert!(validate_rename_name("").is_err());
+        assert!(validate_rename_name("   ").is_err());
+        assert!(validate_rename_name(".").is_err());
+        assert!(validate_rename_name("..").is_err());
+        for bad in ['/', '\\', ':', '*', '?', '"', '<', '>', '|'] {
+            let candidate = format!("foo{bad}bar");
+            assert!(
+                validate_rename_name(&candidate).is_err(),
+                "expected error for invalid char {bad:?}"
+            );
+        }
     }
 }

@@ -496,6 +496,20 @@ pub fn parse_bmp_dims(bytes: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
+/// Strips the 14-byte BITMAPFILEHEADER from raw `.bmp` bytes, returning the CF_DIB payload
+/// (starting with the 40-byte BITMAPINFOHEADER or larger DIB header).
+pub fn build_dib_from_bmp_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 14 + 40 || &bytes[0..2] != b"BM" {
+        return None;
+    }
+    let dib = &bytes[14..];
+    let header_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]) as usize;
+    if header_size < 40 || dib.len() < header_size {
+        return None;
+    }
+    Some(dib.to_vec())
+}
+
 fn read_bmp_dims(path: &Path) -> Option<(u32, u32)> {
     use std::io::Read;
     let mut f = fs::File::open(path).ok()?;
@@ -709,8 +723,13 @@ mod app {
 
     const MONITOR_DEFAULTTONEAREST: DWORD = 2;
 
+    const CF_DIB: UINT = 8;
     const CF_UNICODETEXT: UINT = 13;
     const GMEM_MOVEABLE: UINT = 0x0002;
+    const BI_RGB: u32 = 0;
+    const GDIPLUS_OK: i32 = 0;
+    const IMAGE_LOCK_MODE_READ: u32 = 0x0001;
+    const PIXEL_FORMAT_32BPP_ARGB: i32 = 0x0026_200A;
 
     const TRANSPARENT: i32 = 1;
     const DT_LEFT: UINT = 0x0000_0000;
@@ -920,6 +939,69 @@ mod app {
         ) -> i32;
     }
 
+    #[repr(C)]
+    struct BITMAPINFOHEADER {
+        biSize: u32,
+        biWidth: i32,
+        biHeight: i32,
+        biPlanes: u16,
+        biBitCount: u16,
+        biCompression: u32,
+        biSizeImage: u32,
+        biXPelsPerMeter: i32,
+        biYPelsPerMeter: i32,
+        biClrUsed: u32,
+        biClrImportant: u32,
+    }
+
+    #[repr(C)]
+    struct GdiplusStartupInput {
+        gdiplus_version: u32,
+        debug_event_callback: *const c_void,
+        suppress_background_thread: BOOL,
+        suppress_external_codecs: BOOL,
+    }
+
+    #[repr(C)]
+    struct GpRect {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    }
+
+    #[repr(C)]
+    struct GpBitmapData {
+        width: u32,
+        height: u32,
+        stride: i32,
+        pixel_format: i32,
+        scan0: *mut c_void,
+        reserved: usize,
+    }
+
+    #[link(name = "gdiplus")]
+    extern "system" {
+        fn GdiplusStartup(
+            token: *mut usize,
+            input: *const GdiplusStartupInput,
+            output: *mut c_void,
+        ) -> i32;
+        fn GdiplusShutdown(token: usize);
+        fn GdipCreateBitmapFromFile(filename: *const u16, bitmap: *mut *mut c_void) -> i32;
+        fn GdipGetImageWidth(image: *mut c_void, width: *mut u32) -> i32;
+        fn GdipGetImageHeight(image: *mut c_void, height: *mut u32) -> i32;
+        fn GdipBitmapLockBits(
+            bitmap: *mut c_void,
+            rect: *const GpRect,
+            flags: u32,
+            format: i32,
+            locked_data: *mut GpBitmapData,
+        ) -> i32;
+        fn GdipBitmapUnlockBits(bitmap: *mut c_void, locked_data: *mut GpBitmapData) -> i32;
+        fn GdipDisposeImage(image: *mut c_void) -> i32;
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
@@ -1052,6 +1134,171 @@ mod app {
         };
         unsafe { CloseClipboard() };
         ok
+    }
+
+    fn write_clipboard_dib(hwnd: HWND, dib: &[u8]) -> bool {
+        if dib.is_empty() || !open_clipboard(hwnd) {
+            return false;
+        }
+        let ok = unsafe {
+            let mem = GlobalAlloc(GMEM_MOVEABLE, dib.len());
+            if mem.is_null() {
+                false
+            } else {
+                let dst = GlobalLock(mem);
+                if dst.is_null() {
+                    GlobalFree(mem);
+                    false
+                } else {
+                    std::ptr::copy_nonoverlapping(dib.as_ptr(), dst as *mut u8, dib.len());
+                    GlobalUnlock(mem);
+                    if EmptyClipboard() == 0 {
+                        GlobalFree(mem);
+                        false
+                    } else if SetClipboardData(CF_DIB, mem).is_null() {
+                        GlobalFree(mem);
+                        false
+                    } else {
+                        // System now owns `mem` — do NOT GlobalFree it.
+                        true
+                    }
+                }
+            }
+        };
+        unsafe { CloseClipboard() };
+        ok
+    }
+
+    fn load_dib_with_gdiplus(path: &Path) -> Option<Vec<u8>> {
+        let wide = to_wide(path.to_str()?);
+        unsafe {
+            let mut token: usize = 0;
+            let input = GdiplusStartupInput {
+                gdiplus_version: 1,
+                debug_event_callback: std::ptr::null(),
+                suppress_background_thread: 0,
+                suppress_external_codecs: 0,
+            };
+            if GdiplusStartup(&mut token, &input, null_mut()) != GDIPLUS_OK {
+                return None;
+            }
+
+            let result = (|| -> Option<Vec<u8>> {
+                let mut bitmap: *mut c_void = null_mut();
+                if GdipCreateBitmapFromFile(wide.as_ptr(), &mut bitmap) != GDIPLUS_OK
+                    || bitmap.is_null()
+                {
+                    return None;
+                }
+
+                let mut w: u32 = 0;
+                let mut h: u32 = 0;
+                let dims_ok = GdipGetImageWidth(bitmap, &mut w) == GDIPLUS_OK
+                    && GdipGetImageHeight(bitmap, &mut h) == GDIPLUS_OK
+                    && w > 0
+                    && h > 0
+                    && w <= i32::MAX as u32
+                    && h <= i32::MAX as u32;
+
+                let dib = if dims_ok {
+                    let row_bytes = (w as usize).checked_mul(4)?;
+                    let img_bytes = row_bytes.checked_mul(h as usize)?;
+                    let total_bytes = size_of::<BITMAPINFOHEADER>().checked_add(img_bytes)?;
+                    let img_size_u32 = u32::try_from(img_bytes).ok()?;
+
+                    let lock_rect = GpRect {
+                        x: 0,
+                        y: 0,
+                        width: w as i32,
+                        height: h as i32,
+                    };
+                    let mut locked = GpBitmapData {
+                        width: 0,
+                        height: 0,
+                        stride: 0,
+                        pixel_format: 0,
+                        scan0: null_mut(),
+                        reserved: 0,
+                    };
+                    if GdipBitmapLockBits(
+                        bitmap,
+                        &lock_rect,
+                        IMAGE_LOCK_MODE_READ,
+                        PIXEL_FORMAT_32BPP_ARGB,
+                        &mut locked,
+                    ) == GDIPLUS_OK
+                        && !locked.scan0.is_null()
+                    {
+                        let header = BITMAPINFOHEADER {
+                            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                            biWidth: w as i32,
+                            biHeight: h as i32, // positive => bottom-up DIB
+                            biPlanes: 1,
+                            biBitCount: 32,
+                            biCompression: BI_RGB,
+                            biSizeImage: img_size_u32,
+                            biXPelsPerMeter: 0,
+                            biYPelsPerMeter: 0,
+                            biClrUsed: 0,
+                            biClrImportant: 0,
+                        };
+                        let mut out = vec![0u8; total_bytes];
+                        let header_bytes = std::slice::from_raw_parts(
+                            &header as *const BITMAPINFOHEADER as *const u8,
+                            size_of::<BITMAPINFOHEADER>(),
+                        );
+                        out[..size_of::<BITMAPINFOHEADER>()].copy_from_slice(header_bytes);
+
+                        let dst_base = size_of::<BITMAPINFOHEADER>();
+                        let stride = locked.stride as isize;
+                        let scan0 = locked.scan0 as *const u8;
+                        let h_usize = h as usize;
+                        for y in 0..h_usize {
+                            let src_y = h_usize - 1 - y;
+                            let src_row = scan0.offset(src_y as isize * stride);
+                            let dst_row = dst_base + y * row_bytes;
+                            std::ptr::copy_nonoverlapping(
+                                src_row,
+                                out.as_mut_ptr().add(dst_row),
+                                row_bytes,
+                            );
+                        }
+
+                        let _ = GdipBitmapUnlockBits(bitmap, &mut locked);
+                        Some(out)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let _ = GdipDisposeImage(bitmap);
+                dib
+            })();
+
+            GdiplusShutdown(token);
+            result
+        }
+    }
+
+    fn copy_image_file_to_clipboard(hwnd: HWND, path: &Path) -> bool {
+        if let Some(dib) = load_dib_with_gdiplus(path) {
+            return write_clipboard_dib(hwnd, &dib);
+        }
+        let is_bmp = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("bmp"))
+            .unwrap_or(false);
+        if is_bmp {
+            if let Ok(raw) = fs::read(path) {
+                if let Some(dib) = build_dib_from_bmp_bytes(&raw) {
+                    return write_clipboard_dib(hwnd, &dib);
+                }
+            }
+        }
+        false
     }
 
     // Drawing helpers
@@ -1468,14 +1715,17 @@ mod app {
             let Some(entry) = self.store.entries.iter().find(|e| e.id == id).cloned() else {
                 return;
             };
-            let payload = match entry.kind {
-                ClipKind::Text => entry.text,
+            let ok = match entry.kind {
+                ClipKind::Text => {
+                    !entry.text.is_empty() && write_clipboard_text(self.hwnd, &entry.text)
+                }
                 ClipKind::Image => entry
                     .image_path
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
+                    .as_deref()
+                    .map(|p| copy_image_file_to_clipboard(self.hwnd, p))
+                    .unwrap_or(false),
             };
-            if !payload.is_empty() && write_clipboard_text(self.hwnd, &payload) {
+            if ok {
                 self.last_seq = unsafe { GetClipboardSequenceNumber() };
                 self.store.bump_entry(id, now_unix_secs());
                 self.save_history();
@@ -2583,6 +2833,33 @@ mod tests {
         assert_eq!(parse_bmp_dims(&bytes), Some((320, 180)));
 
         assert_eq!(parse_bmp_dims(&bytes[..10]), None);
+    }
+
+    #[test]
+    fn build_dib_from_bmp_bytes_strips_file_header() {
+        let mut bmp = Vec::with_capacity(14 + 40 + 4);
+        // 14-byte BITMAPFILEHEADER
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&58u32.to_le_bytes()); // file size
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        bmp.extend_from_slice(&54u32.to_le_bytes()); // pixel offset
+        // 40-byte BITMAPINFOHEADER
+        bmp.extend_from_slice(&40u32.to_le_bytes()); // biSize
+        bmp.extend_from_slice(&1i32.to_le_bytes()); // biWidth
+        bmp.extend_from_slice(&1i32.to_le_bytes()); // biHeight
+        bmp.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+        bmp.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // biCompression
+        bmp.extend_from_slice(&4u32.to_le_bytes()); // biSizeImage
+        bmp.extend_from_slice(&[0u8; 16]); // pels + colors
+        // 4-byte pixel payload (BGRA)
+        bmp.extend_from_slice(&[0x11, 0x22, 0x33, 0xFF]);
+
+        let dib = build_dib_from_bmp_bytes(&bmp).expect("valid BMP should produce DIB");
+        assert_eq!(dib.len(), 44);
+        assert_eq!(&dib[0..4], &40u32.to_le_bytes());
+        assert_eq!(&dib[40..44], &[0x11, 0x22, 0x33, 0xFF]);
+        assert_eq!(build_dib_from_bmp_bytes(&bmp[..30]), None);
     }
 
     #[test]
