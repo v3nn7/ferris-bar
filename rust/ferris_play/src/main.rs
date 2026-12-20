@@ -639,6 +639,7 @@ enum HitZone {
     PlayPause,
     Seek,
     Mute,
+    VolSlider,
     Open,
     Fullscreen,
 }
@@ -649,6 +650,7 @@ struct BarLayout {
     time_rect: RECT,
     seek_rect: RECT,
     mute_rect: RECT,
+    vol_slider_rect: RECT,
     vol_rect: RECT,
     open_rect: RECT,
     fs_rect: RECT,
@@ -684,17 +686,24 @@ impl BarLayout {
             right: (fs_rect.left - 4).max(0),
             bottom: h - 4,
         };
-        let vol_w = 42;
+        let vol_w = 40;
         let vol_rect = RECT {
             left: (open_rect.left - 6 - vol_w).max(0),
             top: 0,
             right: (open_rect.left - 6).max(0),
             bottom: h,
         };
+        let vol_slider_w = 80;
+        let vol_slider_rect = RECT {
+            left: (vol_rect.left - 8 - vol_slider_w).max(0),
+            top: 0,
+            right: (vol_rect.left - 8).max(0),
+            bottom: h,
+        };
         let mute_rect = RECT {
-            left: (vol_rect.left - btn_w).max(0),
+            left: (vol_slider_rect.left - 4 - btn_w).max(0),
             top: 4,
-            right: vol_rect.left,
+            right: (vol_slider_rect.left - 4).max(0),
             bottom: h - 4,
         };
         let seek_left = time_rect.right + 10;
@@ -711,6 +720,7 @@ impl BarLayout {
             time_rect,
             seek_rect,
             mute_rect,
+            vol_slider_rect,
             vol_rect,
             open_rect,
             fs_rect,
@@ -722,6 +732,8 @@ impl BarLayout {
             HitZone::PlayPause
         } else if pt_in_rect(x, y, &self.seek_rect) {
             HitZone::Seek
+        } else if pt_in_rect(x, y, &self.vol_slider_rect) {
+            HitZone::VolSlider
         } else if pt_in_rect(x, y, &self.mute_rect) || pt_in_rect(x, y, &self.vol_rect) {
             HitZone::Mute
         } else if pt_in_rect(x, y, &self.open_rect) {
@@ -755,6 +767,7 @@ struct AppState {
     saved_style: isize,
     saved_rect: RECT,
     dragging_seek: bool,
+    dragging_vol: bool,
     hover_zone: HitZone,
     hover_seek: bool,
     current_title: String,
@@ -821,6 +834,7 @@ impl AppState {
             saved_style: WS_OVERLAPPEDWINDOW as isize,
             saved_rect: RECT::default(),
             dragging_seek: false,
+            dragging_vol: false,
             hover_zone: HitZone::None,
             hover_seek: false,
             current_title: String::new(),
@@ -1334,6 +1348,22 @@ impl AppState {
         SelectObject(mem_dc, null_pen);
         DeleteObject(pen);
 
+        // Draw clickable/draggable volume slider
+        let vs = layout.vol_slider_rect;
+        let vs_cy = (vs.top + vs.bottom) / 2;
+        let vs_h = 4;
+        SelectObject(mem_dc, track_brush);
+        RoundRect(mem_dc, vs.left, vs_cy - vs_h / 2, vs.right, vs_cy + vs_h / 2, 4, 4);
+        let eff_vol = if self.is_muted { 0.0 } else { self.volume.clamp(0.0, 1.0) };
+        let fill_right = vs.left + ((vs.right - vs.left) as f32 * eff_vol).round() as INT;
+        if fill_right > vs.left {
+            SelectObject(mem_dc, accent_brush);
+            RoundRect(mem_dc, vs.left, vs_cy - vs_h / 2, fill_right, vs_cy + vs_h / 2, 4, 4);
+        }
+        let vr_knob = if self.hover_zone == HitZone::VolSlider || self.dragging_vol { 6 } else { 4 };
+        SelectObject(mem_dc, text_brush);
+        Ellipse(mem_dc, fill_right - vr_knob, vs_cy - vr_knob, fill_right + vr_knob, vs_cy + vr_knob);
+
         let vol_pct = if self.is_muted {
             "0%".to_string()
         } else {
@@ -1656,6 +1686,10 @@ unsafe extern "system" fn bar_wndproc(
 
                 if st.dragging_seek {
                     st.seek_from_bar_x(x, rc.right - rc.left, rc.bottom - rc.top);
+                } else if st.dragging_vol {
+                    let lay = BarLayout::compute(rc.right - rc.left, rc.bottom - rc.top);
+                    let w = (lay.vol_slider_rect.right - lay.vol_slider_rect.left).max(1) as f32;
+                    st.set_volume((x - lay.vol_slider_rect.left) as f32 / w);
                 } else if changed {
                     InvalidateRect(hwnd, null(), FALSE);
                 }
@@ -1684,6 +1718,13 @@ unsafe extern "system" fn bar_wndproc(
                         SetCapture(hwnd);
                         st.seek_from_bar_x(x, rc.right - rc.left, rc.bottom - rc.top);
                     }
+                    HitZone::VolSlider => {
+                        st.dragging_vol = true;
+                        SetCapture(hwnd);
+                        let lay = BarLayout::compute(rc.right - rc.left, rc.bottom - rc.top);
+                        let w = (lay.vol_slider_rect.right - lay.vol_slider_rect.left).max(1) as f32;
+                        st.set_volume((x - lay.vol_slider_rect.left) as f32 / w);
+                    }
                     HitZone::Mute => st.toggle_mute(),
                     HitZone::Open => st.open_file_dialog(),
                     HitZone::Fullscreen => st.toggle_fullscreen(),
@@ -1695,8 +1736,9 @@ unsafe extern "system" fn bar_wndproc(
         }
         WM_LBUTTONUP => {
             if let Some(st) = get_state(hwnd) {
-                if st.dragging_seek {
+                if st.dragging_seek || st.dragging_vol {
                     st.dragging_seek = false;
+                    st.dragging_vol = false;
                     ReleaseCapture();
                     InvalidateRect(hwnd, null(), FALSE);
                 }
