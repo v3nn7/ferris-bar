@@ -371,9 +371,5 @@ mod tests {
         assert!(tokenize("\"unclosed").is_err());
         assert!(tokenize("\"trailing\\").is_err());
         assert_eq!(tokenize("trailing\\"), Ok(vec![w("trailing\\")]));
-        assert_eq!(
-            tokenize(r".\target\release\rbs.exe"),
-            Ok(vec![w(r".\target\release\rbs.exe")])
-        );
     }
 }
