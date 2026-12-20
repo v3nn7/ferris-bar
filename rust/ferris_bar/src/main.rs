@@ -495,6 +495,7 @@ extern "system" {
     fn IsWindow(hwnd: HWND) -> BOOL;
     fn IsWindowVisible(hwnd: HWND) -> BOOL;
     fn IsIconic(hwnd: HWND) -> BOOL;
+    fn IsZoomed(hwnd: HWND) -> BOOL;
     fn GetWindow(hwnd: HWND, cmd: UINT) -> HWND;
     fn GetWindowLongPtrW(hwnd: HWND, idx: i32) -> isize;
     fn GetClassLongPtrW(hwnd: HWND, idx: i32) -> usize;
@@ -555,7 +556,20 @@ struct MINIMIZEDMETRICS {
 
 const SPI_GETMINIMIZEDMETRICS: UINT = 0x002B;
 const SPI_SETMINIMIZEDMETRICS: UINT = 0x002C;
+const SPI_SETWORKAREA: UINT = 0x002F;
+const SPIF_SENDCHANGE: UINT = 0x0002;
 const ARW_HIDE: i32 = 0x0008;
+
+fn set_work_area(mut rc: RECT) {
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_SETWORKAREA,
+            0,
+            (&mut rc as *mut RECT).cast(),
+            SPIF_SENDCHANGE,
+        );
+    }
+}
 
 fn kill_stray_explorer() {
     unsafe {
@@ -1688,7 +1702,7 @@ fn get_window_title(hwnd: HWND) -> String {
 fn is_primary_foreground_fullscreen(self_hwnd: HWND, pid_cache: &mut HashMap<DWORD, String>) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
-        if fg == 0 || fg == self_hwnd || IsWindowVisible(fg) == 0 || IsIconic(fg) != 0 {
+        if fg == 0 || fg == self_hwnd || IsWindowVisible(fg) == 0 || IsIconic(fg) != 0 || IsZoomed(fg) != 0 {
             return false;
         }
         let mut pid: DWORD = 0;
@@ -2628,6 +2642,14 @@ fn register_and_position_appbar(state: &mut AppState) {
             abd.u_edge = ABE_BOTTOM;
             abd.rc = bar;
             SHAppBarMessage(ABM_SETPOS, &mut abd);
+            // SHAppBarMessage is a no-op without explorer.exe, so also set rcWork directly!
+            let work = RECT {
+                left: state.mon_rect.left,
+                top: state.mon_rect.top,
+                right: state.mon_rect.right,
+                bottom: state.mon_rect.bottom - bar.height(),
+            };
+            set_work_area(work);
         }
     }
 
@@ -3222,7 +3244,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM
             if wp == ABN_POSCHANGED {
                 register_and_position_appbar(state);
             } else if wp == ABN_FULLSCREENAPP {
-                set_fullscreen_hidden(state, lp != 0);
+                let fs = if lp != 0 {
+                    is_primary_foreground_fullscreen(hwnd, &mut state.pid_cache)
+                } else {
+                    false
+                };
+                set_fullscreen_hidden(state, fs);
             }
             0
         }

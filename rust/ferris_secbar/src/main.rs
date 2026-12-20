@@ -371,6 +371,7 @@ extern "system" {
     fn EnumWindows(lp_enum_func: EnumWindowsProc, lparam: LPARAM) -> BOOL;
     fn IsWindowVisible(hwnd: HWND) -> BOOL;
     fn IsIconic(hwnd: HWND) -> BOOL;
+    fn IsZoomed(hwnd: HWND) -> BOOL;
     fn GetWindowRect(hwnd: HWND, lp_rect: *mut RECT) -> BOOL;
     fn GetWindowTextLengthW(hwnd: HWND) -> i32;
     fn GetWindowTextW(hwnd: HWND, lp_string: *mut u16, n_max_count: i32) -> i32;
@@ -386,6 +387,7 @@ extern "system" {
     fn SetCursor(h_cursor: HCURSOR) -> HCURSOR;
     fn TrackMouseEvent(lp_event_track: *mut TRACKMOUSEEVENT) -> BOOL;
     fn GetCursorPos(lp_point: *mut POINT) -> BOOL;
+    fn SystemParametersInfoW(ui_action: UINT, ui_param: UINT, pv_param: *mut c_void, f_win_ini: UINT) -> BOOL;
     fn CreatePopupMenu() -> HMENU;
     fn AppendMenuW(h_menu: HMENU, u_flags: UINT, u_id_new_item: usize, lp_new_item: *const u16) -> BOOL;
     fn TrackPopupMenu(
@@ -736,6 +738,20 @@ fn is_shell_class(cls: &str) -> bool {
             | "Shell_SecondaryTrayWnd"
             | "Windows.UI.Core.CoreWindow"
     )
+}
+
+const SPI_SETWORKAREA: UINT = 0x002F;
+const SPIF_SENDCHANGE: UINT = 0x0002;
+
+fn set_monitor_work_area(mut rc: RECT) {
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_SETWORKAREA,
+            0,
+            (&mut rc as *mut RECT).cast(),
+            SPIF_SENDCHANGE,
+        );
+    }
 }
 
 fn rect_covers_monitor(win_rect: RECT, mon_rect: RECT) -> bool {
@@ -1092,7 +1108,7 @@ fn is_fullscreen_on_monitor(self_hwnd: HWND, mon_rect: RECT) -> bool {
         if fg == 0 || fg == self_hwnd {
             return false;
         }
-        if IsWindowVisible(fg) == 0 || IsIconic(fg) != 0 {
+        if IsWindowVisible(fg) == 0 || IsIconic(fg) != 0 || IsZoomed(fg) != 0 {
             return false;
         }
         if is_window_cloaked(fg) {
@@ -1612,6 +1628,14 @@ impl AppState {
             unsafe {
                 SHAppBarMessage(ABM_SETPOS, &mut abd);
             }
+            // SHAppBarMessage is a no-op without explorer.exe, so reserve rcWork directly at OS level!
+            let work = RECT {
+                left: m.left,
+                top: m.top,
+                right: m.right,
+                bottom: top,
+            };
+            set_monitor_work_area(work);
         }
 
         unsafe {
@@ -2315,7 +2339,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
             if wparam == ABN_POSCHANGED {
                 st.appbar_set_pos();
             } else if wparam == ABN_FULLSCREENAPP {
-                let fs = lparam != 0 || is_fullscreen_on_monitor(st.hwnd, st.monitor.rect);
+                let fs = if lparam != 0 {
+                    is_fullscreen_on_monitor(st.hwnd, st.monitor.rect)
+                } else {
+                    false
+                };
                 st.apply_fullscreen_state(fs);
             }
             return 0;
