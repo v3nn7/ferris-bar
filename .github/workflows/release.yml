@@ -43,7 +43,7 @@ jobs:
             'ferris_core', 'ferris_bar', 'ferris_desktop', 'ferris_secbar',
             'ferris_watchdog', 'ferris_files', 'ferris_settings', 'ferris_taskmgr',
             'ferris_launcher', 'ferris_quicksettings', 'ferris_alttab',
-            'ferris_clip_ui', 'ferris_audio', 'ferris_network', 'ferris_weather',
+            'ferris_clipboard', 'ferris_audio', 'ferris_network', 'ferris_weather',
             'ferris_calendar', 'ferris_notifs', 'ferris_shot', 'ferris_power',
             'ferris_run', 'ferris_calc', 'ferris_note', 'ferris_view',
             'ferris_openwith', 'ferris_picker', 'ferris_picker_hook', 'ferris_sh',
@@ -53,9 +53,15 @@ jobs:
           )
           foreach ($c in $crates) {
             $path = "rust\$c\Cargo.toml"
-            if (Test-Path $path) {
-              Write-Host "Building $c..."
-              cargo build --release --manifest-path $path
+            if (-not (Test-Path $path)) {
+              Write-Error "Missing crate manifest: $path"
+              exit 1
+            }
+            Write-Host "Building $c..."
+            cargo build --release --manifest-path $path
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "Failed building $c (exit $LASTEXITCODE)"
+              exit $LASTEXITCODE
             }
           }
           # Stage freshly compiled release binaries next to ferris-shell.nsi inputs
