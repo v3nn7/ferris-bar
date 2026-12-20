@@ -47,6 +47,7 @@ const SW_SHOW: i32 = 5;
 const SM_CMONITORS: i32 = 80;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
 const MAX_PATH: usize = 260;
 
@@ -98,6 +99,49 @@ extern "system" {
     fn CloseClipboard() -> BOOL;
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GUID {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+#[repr(C)]
+struct GdiplusStartupInput {
+    gdiplus_version: u32,
+    debug_event_callback: *const c_void,
+    suppress_background_thread: BOOL,
+    suppress_external_codecs: BOOL,
+}
+
+// PNG encoder CLSID: {557CF406-1A04-11D3-9A73-0000F81EF32E}
+const CLSID_PNG: GUID = GUID {
+    data1: 0x557C_F406,
+    data2: 0x1A04,
+    data3: 0x11D3,
+    data4: [0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E],
+};
+
+#[link(name = "gdiplus")]
+extern "system" {
+    fn GdiplusStartup(
+        token: *mut usize,
+        input: *const GdiplusStartupInput,
+        output: *mut c_void,
+    ) -> i32;
+    fn GdiplusShutdown(token: usize);
+    fn GdipCreateBitmapFromFile(filename: *const u16, bitmap: *mut *mut c_void) -> i32;
+    fn GdipSaveImageToFile(
+        image: *mut c_void,
+        filename: *const u16,
+        clsid_encoder: *const GUID,
+        encoder_params: *const c_void,
+    ) -> i32;
+    fn GdipDisposeImage(image: *mut c_void) -> i32;
+}
+
 /// RAII wrapper so handles are always closed.
 struct OwnedHandle(HANDLE);
 
@@ -124,6 +168,9 @@ const COMPANION_CHECK_INTERVAL_MS: u32 = 4000;
 const COMPANION_RESTART_COOLDOWN: Duration = Duration::from_secs(3);
 const CLIP_MAX_ENTRIES: usize = 40;
 const CLIP_MAX_TEXT_CHARS: usize = 32_768;
+const CLIP_IMAGE_KEEP_COUNT: usize = 12;
+const CLIP_THUMB_MAX_W: usize = 120;
+const CLIP_THUMB_MAX_H: usize = 72;
 
 // ---------------------------------------------------------------------------
 // Clipboard history watcher (matches ferris-clip-ui history.tsv format)
@@ -267,6 +314,273 @@ fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
+fn build_bmp_from_dib(dib: &[u8]) -> Option<Vec<u8>> {
+    if dib.len() < 40 {
+        return None;
+    }
+    let bi_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]) as usize;
+    if bi_size < 40 || bi_size > dib.len() {
+        return None;
+    }
+    let bit_count = u16::from_le_bytes([dib[14], dib[15]]) as usize;
+    let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
+    let clr_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]) as usize;
+    let palette_bytes = if clr_used > 0 {
+        clr_used * 4
+    } else if bit_count <= 8 {
+        (1usize << bit_count) * 4
+    } else if compression == 3 /* BI_BITFIELDS */ && bi_size == 40 {
+        12
+    } else {
+        0
+    };
+    let bf_off_bits = (14 + bi_size + palette_bytes) as u32;
+    let file_size = (14 + dib.len()) as u32;
+
+    let mut bmp = Vec::with_capacity(14 + dib.len());
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&file_size.to_le_bytes());
+    bmp.extend_from_slice(&0u16.to_le_bytes());
+    bmp.extend_from_slice(&0u16.to_le_bytes());
+    bmp.extend_from_slice(&bf_off_bits.to_le_bytes());
+    bmp.extend_from_slice(dib);
+    Some(bmp)
+}
+
+fn thumb_dimensions(src_w: usize, src_h: usize, max_w: usize, max_h: usize) -> (usize, usize) {
+    if src_w == 0 || src_h == 0 || max_w == 0 || max_h == 0 {
+        return (0, 0);
+    }
+    let scale = (max_w as f64 / src_w as f64)
+        .min(max_h as f64 / src_h as f64)
+        .min(1.0);
+    let tw = ((src_w as f64 * scale).round() as usize).clamp(1, max_w);
+    let th = ((src_h as f64 * scale).round() as usize).clamp(1, max_h);
+    (tw, th)
+}
+
+/// Downscales a 24bpp or 32bpp uncompressed/bitfields DIB into a compact
+/// bottom-up 24bpp Windows BMP thumbnail preserving aspect ratio.
+fn render_dib_thumbnail_bmp(dib: &[u8], max_w: usize, max_h: usize) -> Option<Vec<u8>> {
+    if dib.len() < 40 {
+        return None;
+    }
+    let bi_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]) as usize;
+    if bi_size < 40 || bi_size > dib.len() {
+        return None;
+    }
+    let bi_width = i32::from_le_bytes([dib[4], dib[5], dib[6], dib[7]]);
+    let bi_height = i32::from_le_bytes([dib[8], dib[9], dib[10], dib[11]]);
+    let bit_count = u16::from_le_bytes([dib[14], dib[15]]) as usize;
+    let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
+    let clr_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]) as usize;
+
+    if bi_width <= 0 || bi_height == 0 {
+        return None;
+    }
+    let bytes_per_px = match (bit_count, compression) {
+        (24, 0) => 3usize,
+        (32, 0) | (32, 3) => 4usize,
+        _ => return None,
+    };
+    let palette_bytes = if clr_used > 0 {
+        clr_used * 4
+    } else if compression == 3 && bi_size == 40 {
+        12
+    } else {
+        0
+    };
+    let pixel_offset = bi_size.checked_add(palette_bytes)?;
+    let src_w = bi_width as usize;
+    let src_h = bi_height.unsigned_abs() as usize;
+    let top_down = bi_height < 0;
+    let src_stride = (src_w.checked_mul(bytes_per_px)? + 3) & !3;
+    let needed = pixel_offset.checked_add(src_stride.checked_mul(src_h)?)?;
+    if dib.len() < needed {
+        return None;
+    }
+
+    let (tw, th) = thumb_dimensions(src_w, src_h, max_w, max_h);
+    if tw == 0 || th == 0 {
+        return None;
+    }
+
+    let raw_row = tw * 3;
+    let dst_stride = (raw_row + 3) & !3;
+    let pixel_data_size = dst_stride * th;
+    let file_size = 54 + pixel_data_size;
+    let mut out = Vec::with_capacity(file_size);
+
+    // BITMAPFILEHEADER (14 bytes)
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(file_size as u32).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    // BITMAPINFOHEADER (40 bytes)
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(tw as i32).to_le_bytes());
+    out.extend_from_slice(&(th as i32).to_le_bytes()); // positive = bottom-up
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    out.extend_from_slice(&(pixel_data_size as u32).to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    let pad = dst_stride - raw_row;
+    let pad_bytes = [0u8; 3];
+    for dy in (0..th).rev() {
+        let sy_top = (dy * src_h) / th;
+        let src_row = if top_down { sy_top } else { src_h - 1 - sy_top };
+        let row_off = pixel_offset + src_row * src_stride;
+        for dx in 0..tw {
+            let sx = (dx * src_w) / tw;
+            let p = row_off + sx * bytes_per_px;
+            out.push(dib[p]);     // B
+            out.push(dib[p + 1]); // G
+            out.push(dib[p + 2]); // R
+        }
+        if pad > 0 {
+            out.extend_from_slice(&pad_bytes[..pad]);
+        }
+    }
+    Some(out)
+}
+
+/// Converts a BMP file to PNG using built-in `gdiplus.dll` and immediately shuts GDI+ down.
+fn convert_bmp_to_png_gdiplus(src_bmp: &Path, dst_png: &Path) -> bool {
+    let (Some(src_str), Some(dst_str)) = (src_bmp.to_str(), dst_png.to_str()) else {
+        return false;
+    };
+    let wide_src = wide(src_str);
+    let wide_dst = wide(dst_str);
+
+    unsafe {
+        let mut token: usize = 0;
+        let input = GdiplusStartupInput {
+            gdiplus_version: 1,
+            debug_event_callback: std::ptr::null(),
+            suppress_background_thread: 0,
+            suppress_external_codecs: 0,
+        };
+        if GdiplusStartup(&mut token, &input, std::ptr::null_mut()) != 0 {
+            return false;
+        }
+
+        let mut image: *mut c_void = std::ptr::null_mut();
+        let load_status = GdipCreateBitmapFromFile(wide_src.as_ptr(), &mut image);
+        let ok = if load_status == 0 && !image.is_null() {
+            let save_status = GdipSaveImageToFile(
+                image,
+                wide_dst.as_ptr(),
+                &CLSID_PNG,
+                std::ptr::null(),
+            );
+            GdipDisposeImage(image);
+            save_status == 0
+        } else {
+            false
+        };
+
+        GdiplusShutdown(token);
+        ok
+    }
+}
+
+fn prune_old_clip_images(cache_dir: &Path, keep: usize) {
+    let thumbs_dir = cache_dir.join("thumbs");
+    if let Ok(rd) = fs::read_dir(cache_dir) {
+        let mut pngs: Vec<(u128, String, PathBuf)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                let name = p.file_name()?.to_string_lossy().into_owned();
+                if name.starts_with("clip_") && name.ends_with(".png") {
+                    let m = e
+                        .metadata()
+                        .ok()?
+                        .modified()
+                        .ok()?
+                        .duration_since(UNIX_EPOCH)
+                        .ok()?
+                        .as_nanos();
+                    Some((m, name, p))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        pngs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (_, name, old_p) in pngs.into_iter().skip(keep) {
+            let _ = fs::remove_file(old_p);
+            if let Some(stem) = name.strip_suffix(".png") {
+                let _ = fs::remove_file(thumbs_dir.join(format!("{stem}.bmp")));
+            }
+        }
+    }
+}
+
+fn save_dib_bytes_to_dir(dib: &[u8], cache_dir: &Path) -> Option<PathBuf> {
+    let bmp = build_bmp_from_dib(dib)?;
+    let _ = fs::create_dir_all(cache_dir);
+    let thumbs_dir = cache_dir.join("thumbs");
+    let _ = fs::create_dir_all(&thumbs_dir);
+
+    let ts = now_unix_secs();
+    let tmp_path = cache_dir.join(format!("clip_{ts}.bmp.tmp"));
+    let png_path = cache_dir.join(format!("clip_{ts}.png"));
+    let thumb_path = thumbs_dir.join(format!("clip_{ts}.bmp"));
+
+    if fs::write(&tmp_path, &bmp).is_err() {
+        return None;
+    }
+    let converted = convert_bmp_to_png_gdiplus(&tmp_path, &png_path);
+    let _ = fs::remove_file(&tmp_path);
+    if !converted {
+        return None;
+    }
+
+    if let Some(thumb_bmp) = render_dib_thumbnail_bmp(dib, CLIP_THUMB_MAX_W, CLIP_THUMB_MAX_H) {
+        let _ = fs::write(&thumb_path, &thumb_bmp);
+    }
+
+    prune_old_clip_images(cache_dir, CLIP_IMAGE_KEEP_COUNT);
+    Some(png_path)
+}
+
+fn save_clipboard_dib_to_dir(cache_dir: &Path) -> Option<PathBuf> {
+    let dib = unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let h_data = GetClipboardData(CF_DIB);
+        let dib_bytes = if !h_data.is_null() {
+            let size = GlobalSize(h_data);
+            let ptr = GlobalLock(h_data) as *const u8;
+            if !ptr.is_null() && size >= 40 && size <= 64 * 1024 * 1024 {
+                let slice = std::slice::from_raw_parts(ptr, size);
+                let out = slice.to_vec();
+                GlobalUnlock(h_data);
+                Some(out)
+            } else {
+                if !ptr.is_null() {
+                    GlobalUnlock(h_data);
+                }
+                None
+            }
+        } else {
+            None
+        };
+        CloseClipboard();
+        dib_bytes?
+    };
+
+    save_dib_bytes_to_dir(&dib, cache_dir)
+}
+
 fn read_clipboard_text() -> Option<String> {
     unsafe {
         if OpenClipboard(std::ptr::null_mut()) == 0 {
@@ -337,6 +651,9 @@ impl ClipboardWatcher {
         self.last_seq = seq;
 
         let Some(text) = read_clipboard_text() else {
+            if let Some(dir) = self.history_path.parent() {
+                let _ = save_clipboard_dib_to_dir(dir);
+            }
             return;
         };
         if text.trim().is_empty() {
@@ -1038,5 +1355,95 @@ mod tests {
     fn fnv1a_hash_is_stable_and_distinct() {
         assert_eq!(fnv1a_64(b"ferris"), fnv1a_64(b"ferris"));
         assert_ne!(fnv1a_64(b"ferris"), fnv1a_64(b"bar"));
+    }
+
+    fn make_test_dib_32bpp(w: i32, h: i32) -> Vec<u8> {
+        let abs_h = h.unsigned_abs() as usize;
+        let uw = w as usize;
+        let mut dib = Vec::with_capacity(40 + uw * abs_h * 4);
+        dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+        dib.extend_from_slice(&w.to_le_bytes()); // biWidth
+        dib.extend_from_slice(&h.to_le_bytes()); // biHeight
+        dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+        dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+        dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression (BI_RGB)
+        dib.extend_from_slice(&((uw * abs_h * 4) as u32).to_le_bytes());
+        dib.extend_from_slice(&0i32.to_le_bytes());
+        dib.extend_from_slice(&0i32.to_le_bytes());
+        dib.extend_from_slice(&0u32.to_le_bytes());
+        dib.extend_from_slice(&0u32.to_le_bytes());
+        for y in 0..abs_h {
+            for x in 0..uw {
+                dib.push((x & 0xFF) as u8);
+                dib.push((y & 0xFF) as u8);
+                dib.push(0xE0);
+                dib.push(0xFF);
+            }
+        }
+        dib
+    }
+
+    #[test]
+    fn thumb_dimensions_preserves_aspect_ratio() {
+        assert_eq!(thumb_dimensions(1920, 1080, 120, 72), (120, 68));
+        assert_eq!(thumb_dimensions(100, 500, 120, 72), (14, 72));
+        assert_eq!(thumb_dimensions(80, 40, 120, 72), (80, 40));
+        assert_eq!(thumb_dimensions(0, 100, 120, 72), (0, 0));
+    }
+
+    #[test]
+    fn save_dib_writes_real_png_and_thumb_bmp() {
+        let dir = std::env::temp_dir().join(format!("ferris-watchdog-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let dib = make_test_dib_32bpp(240, 120);
+
+        let saved = save_dib_bytes_to_dir(&dib, &dir).expect("should save PNG");
+        assert_eq!(saved.extension().and_then(|s| s.to_str()), Some("png"));
+        let png_bytes = fs::read(&saved).expect("read png");
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let stem = saved.file_stem().unwrap().to_string_lossy();
+        let tmp = dir.join(format!("{stem}.bmp.tmp"));
+        assert!(!tmp.exists(), "temp bmp should be deleted");
+
+        let thumb = dir.join("thumbs").join(format!("{stem}.bmp"));
+        let thumb_bytes = fs::read(&thumb).expect("read thumb bmp");
+        assert!(thumb_bytes.starts_with(b"BM"));
+        let tw = i32::from_le_bytes(thumb_bytes[18..22].try_into().unwrap());
+        let th = i32::from_le_bytes(thumb_bytes[22..26].try_into().unwrap());
+        assert_eq!((tw, th), (120, 60));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_keeps_newest_pngs_and_matching_thumbs() {
+        let dir = std::env::temp_dir().join(format!("ferris-watchdog-prune-{}", std::process::id()));
+        let thumbs = dir.join("thumbs");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&thumbs).unwrap();
+
+        for i in 0..15 {
+            let png = dir.join(format!("clip_{:04}.png", i));
+            let thumb = thumbs.join(format!("clip_{:04}.bmp", i));
+            fs::write(&png, b"png").unwrap();
+            fs::write(&thumb, b"bmp").unwrap();
+        }
+        prune_old_clip_images(&dir, 12);
+
+        let kept_pngs = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("png"))
+            .count();
+        let kept_thumbs = fs::read_dir(&thumbs)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("bmp"))
+            .count();
+        assert_eq!(kept_pngs, 12);
+        assert_eq!(kept_thumbs, 12);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -729,6 +729,9 @@ fn is_shell_class(cls: &str) -> bool {
         cls,
         "Progman"
             | "WorkerW"
+            | "FerrisDesktopRust"
+            | "FerrisBarRust"
+            | "FerrisSecondaryBar"
             | "Shell_TrayWnd"
             | "Shell_SecondaryTrayWnd"
             | "Windows.UI.Core.CoreWindow"

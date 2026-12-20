@@ -46,7 +46,7 @@ jobs:
             'ferris_clipboard', 'ferris_audio', 'ferris_network', 'ferris_weather',
             'ferris_calendar', 'ferris_notifs', 'ferris_shot', 'ferris_power',
             'ferris_run', 'ferris_calc', 'ferris_note', 'ferris_view',
-            'ferris_openwith', 'ferris_picker', 'ferris_picker_hook', 'ferris_sh',
+            'ferris_openwith', 'ferris_picker', 'ferris_picker_hook', 'ferris_play', 'ferris_sh',
             'ferrisfetch', 'tokferris', 'ferris_copy', 'ferris_props',
             'ferris_elevate', 'ferris_hash', 'ferris_zip', 'ferris_du',
             'ferris_find', 'ferris_bench'

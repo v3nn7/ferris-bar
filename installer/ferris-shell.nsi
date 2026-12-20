@@ -6,7 +6,7 @@ Unicode true
 !include "LogicLib.nsh"
 
 !define APP_NAME        "FerrisShell"
-!define APP_VERSION     "3.0.0"
+!define APP_VERSION     "3.1.0"
 !define APP_PUBLISHER   "FerrisShell"
 !define SRC_DIR         ".."
 !define INSTALL_SUBDIR  ".config\ferris-bar"
@@ -98,6 +98,7 @@ Section "!${APP_NAME} Core (wymagane)" SecCore
   ; Include new native tools
   File /nonfatal "${SRC_DIR}\ferris-openwith.exe"
   File /nonfatal "${SRC_DIR}\ferris-picker-hook.exe"
+  File /nonfatal "${SRC_DIR}\ferris-play.exe"
   ; Assets & helper scripts
   File /nonfatal "${SRC_DIR}\ferris.png"
   File "${SRC_DIR}\LICENSE"

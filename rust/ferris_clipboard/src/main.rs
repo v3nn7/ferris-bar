@@ -376,7 +376,18 @@ impl ClipStore {
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            let dims = read_png_dims(&path);
+            let dims = read_png_dims(&path).or_else(|| {
+                let is_bmp = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("bmp"))
+                    .unwrap_or(false);
+                if is_bmp {
+                    read_bmp_dims(&path)
+                } else {
+                    None
+                }
+            });
             imgs.push((path, meta.len(), dims, modified_unix));
         }
         imgs.sort_by(|a, b| b.3.cmp(&a.3));
@@ -471,6 +482,28 @@ fn read_png_dims(path: &Path) -> Option<(u32, u32)> {
     parse_png_dims(&buf)
 }
 
+/// Parses BMP width/height directly from the BITMAPINFOHEADER at offsets 18..26.
+pub fn parse_bmp_dims(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 26 || &bytes[0..2] != b"BM" {
+        return None;
+    }
+    let w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+    let h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs();
+    if w <= 0 || h == 0 {
+        None
+    } else {
+        Some((w as u32, h))
+    }
+}
+
+fn read_bmp_dims(path: &Path) -> Option<(u32, u32)> {
+    use std::io::Read;
+    let mut f = fs::File::open(path).ok()?;
+    let mut buf = [0u8; 26];
+    f.read_exact(&mut buf).ok()?;
+    parse_bmp_dims(&buf)
+}
+
 pub fn preview_text(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut prev_ws = false;
@@ -534,6 +567,7 @@ pub fn format_bytes(bytes: u64) -> String {
 #[cfg(not(test))]
 mod app {
     use super::*;
+    use std::collections::HashMap;
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
     use std::ptr::{null, null_mut};
@@ -698,6 +732,24 @@ mod app {
     const PS_SOLID: i32 = 0;
     const NULL_BRUSH: i32 = 5;
     const SRCCOPY: DWORD = 0x00CC_0020;
+    const HALFTONE: i32 = 4;
+    const RGN_AND: i32 = 1;
+    const IMAGE_BITMAP: UINT = 0;
+    const LR_LOADFROMFILE: UINT = 0x0010;
+    const LR_CREATEDIBSECTION: UINT = 0x2000;
+    const MAX_THUMB_CACHE: usize = 24;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct BITMAP {
+        bmType: i32,
+        bmWidth: i32,
+        bmHeight: i32,
+        bmWidthBytes: i32,
+        bmPlanes: u16,
+        bmBitsPixel: u16,
+        bmBits: *mut c_void,
+    }
 
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
@@ -770,6 +822,14 @@ mod app {
         fn SetClipboardData(format: UINT, mem: HANDLE) -> HANDLE;
         fn IsClipboardFormatAvailable(format: UINT) -> BOOL;
         fn GetClipboardSequenceNumber() -> DWORD;
+        fn LoadImageW(
+            hInst: HINSTANCE,
+            name: *const u16,
+            r#type: UINT,
+            cx: i32,
+            cy: i32,
+            fuLoad: UINT,
+        ) -> HANDLE;
     }
 
     #[link(name = "gdi32")]
@@ -790,6 +850,31 @@ mod app {
             y1: i32,
             rop: DWORD,
         ) -> BOOL;
+        fn StretchBlt(
+            hdcDest: HDC,
+            xDest: i32,
+            yDest: i32,
+            wDest: i32,
+            hDest: i32,
+            hdcSrc: HDC,
+            xSrc: i32,
+            ySrc: i32,
+            wSrc: i32,
+            hSrc: i32,
+            rop: DWORD,
+        ) -> BOOL;
+        fn SetStretchBltMode(hdc: HDC, mode: i32) -> i32;
+        fn SetBrushOrgEx(hdc: HDC, x: i32, y: i32, lppt: *mut POINT) -> BOOL;
+        fn GetObjectW(h: HANDLE, c: i32, pv: *mut c_void) -> i32;
+        fn CreateRoundRectRgn(
+            x1: i32,
+            y1: i32,
+            x2: i32,
+            y2: i32,
+            w: i32,
+            h: i32,
+        ) -> HANDLE;
+        fn ExtSelectClipRgn(hdc: HDC, hrgn: HANDLE, mode: i32) -> i32;
         fn CreateSolidBrush(color: DWORD) -> HBRUSH;
         fn CreatePen(style: i32, width: i32, color: DWORD) -> HPEN;
         fn RoundRect(
@@ -1044,6 +1129,61 @@ mod app {
         }
     }
 
+    fn draw_thumb_cover(hdc: HDC, r: RECT, hbmp: HBITMAP, radius: i32) {
+        let dst_w = r.right - r.left;
+        let dst_h = r.bottom - r.top;
+        if dst_w <= 0 || dst_h <= 0 || hbmp.is_null() {
+            return;
+        }
+        let mut bm = BITMAP::default();
+        let got = unsafe {
+            GetObjectW(
+                hbmp as HANDLE,
+                size_of::<BITMAP>() as i32,
+                &mut bm as *mut _ as *mut c_void,
+            )
+        };
+        if got == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
+            return;
+        }
+        let src_w = bm.bmWidth;
+        let src_h = bm.bmHeight;
+
+        let dst_aspect = dst_w as f64 / dst_h as f64;
+        let src_aspect = src_w as f64 / src_h as f64;
+        let (crop_x, crop_y, crop_w, crop_h) = if src_aspect > dst_aspect {
+            let cw = (src_h as f64 * dst_aspect).round().clamp(1.0, src_w as f64) as i32;
+            ((src_w - cw) / 2, 0, cw, src_h)
+        } else {
+            let ch = (src_w as f64 / dst_aspect).round().clamp(1.0, src_h as f64) as i32;
+            (0, (src_h - ch) / 2, src_w, ch)
+        };
+
+        unsafe {
+            let mem_dc = CreateCompatibleDC(hdc);
+            if mem_dc.is_null() {
+                return;
+            }
+            let old_obj = SelectObject(mem_dc, hbmp as HGDIOBJ);
+            let saved = SaveDC(hdc);
+            let rgn = CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, radius, radius);
+            if !rgn.is_null() {
+                ExtSelectClipRgn(hdc, rgn, RGN_AND);
+            }
+            SetStretchBltMode(hdc, HALFTONE);
+            SetBrushOrgEx(hdc, 0, 0, null_mut());
+            StretchBlt(
+                hdc, r.left, r.top, dst_w, dst_h, mem_dc, crop_x, crop_y, crop_w, crop_h, SRCCOPY,
+            );
+            RestoreDC(hdc, saved);
+            if !rgn.is_null() {
+                DeleteObject(rgn as HGDIOBJ);
+            }
+            SelectObject(mem_dc, old_obj);
+            DeleteDC(mem_dc);
+        }
+    }
+
     fn pt_in_rect(r: RECT, x: i32, y: i32) -> bool {
         x >= r.left && x < r.right && y >= r.top && y < r.bottom
     }
@@ -1180,6 +1320,7 @@ mod app {
         height: i32,
         backbuf: Backbuffer,
         fonts: Fonts,
+        thumb_cache: HashMap<String, Option<HBITMAP>>,
         // Computed hit rects (updated on layout/paint)
         clear_rect: RECT,
         close_rect: RECT,
@@ -1350,9 +1491,86 @@ mod app {
             }
         }
 
+        fn clear_thumb_cache(cache: &mut HashMap<String, Option<HBITMAP>>) {
+            for (_, val) in cache.drain() {
+                if let Some(hbmp) = val {
+                    if !hbmp.is_null() {
+                        unsafe {
+                            DeleteObject(hbmp as HGDIOBJ);
+                        }
+                    }
+                }
+            }
+        }
+
+        fn evict_thumb(cache: &mut HashMap<String, Option<HBITMAP>>, path: &Path) {
+            let key = path.to_string_lossy().into_owned();
+            if let Some(Some(hbmp)) = cache.remove(&key) {
+                if !hbmp.is_null() {
+                    unsafe {
+                        DeleteObject(hbmp as HGDIOBJ);
+                    }
+                }
+            }
+        }
+
+        fn load_bmp_file(path: &Path) -> Option<HBITMAP> {
+            let wide = to_wide(path.to_str()?);
+            let h = unsafe {
+                LoadImageW(
+                    null_mut(),
+                    wide.as_ptr(),
+                    IMAGE_BITMAP,
+                    0,
+                    0,
+                    LR_LOADFROMFILE | LR_CREATEDIBSECTION,
+                )
+            };
+            if h.is_null() {
+                None
+            } else {
+                Some(h)
+            }
+        }
+
+        fn get_or_load_thumb(
+            cache: &mut HashMap<String, Option<HBITMAP>>,
+            path: &Path,
+        ) -> Option<HBITMAP> {
+            let key = path.to_string_lossy().into_owned();
+            if let Some(&cached) = cache.get(&key) {
+                return cached;
+            }
+            let mut bmp = None;
+            if let (Some(parent), Some(stem)) = (path.parent(), path.file_stem()) {
+                let mut thumb_name = stem.to_os_string();
+                thumb_name.push(".bmp");
+                let thumb_path = parent.join("thumbs").join(thumb_name);
+                if thumb_path.is_file() {
+                    bmp = Self::load_bmp_file(&thumb_path);
+                }
+            }
+            if bmp.is_none() {
+                let is_bmp = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("bmp"))
+                    .unwrap_or(false);
+                if is_bmp {
+                    bmp = Self::load_bmp_file(path);
+                }
+            }
+            if cache.len() >= MAX_THUMB_CACHE {
+                Self::clear_thumb_cache(cache);
+            }
+            cache.insert(key, bmp);
+            bmp
+        }
+
         fn delete_entry(&mut self, id: u64) {
             if let Some(removed) = self.store.delete(id) {
                 if let Some(path) = removed.image_path {
+                    Self::evict_thumb(&mut self.thumb_cache, &path);
                     let _ = fs::remove_file(path);
                 }
                 self.save_history();
@@ -1365,6 +1583,7 @@ mod app {
             let removed = self.store.clear_unpinned();
             for entry in removed {
                 if let Some(path) = entry.image_path {
+                    Self::evict_thumb(&mut self.thumb_cache, &path);
                     let _ = fs::remove_file(path);
                 }
             }
@@ -1700,35 +1919,11 @@ mod app {
                             );
                         }
                         ClipKind::Image => {
-                            let icon_r = RECT {
-                                left: text_left,
-                                top: card_r.top + self.scale(10),
-                                right: text_left + self.scale(28),
-                                bottom: card_r.top + self.scale(38),
-                            };
-                            draw_round_rect(hdc, icon_r, self.scale(6), C_ACCENT_SOFT, None);
-                            draw_text(
-                                hdc,
-                                GLYPH_IMAGE,
-                                icon_r,
-                                self.fonts.icon_sm,
-                                C_ACCENT,
-                                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                            );
+                            let thumb_bmp = entry
+                                .image_path
+                                .as_deref()
+                                .and_then(|p| Self::get_or_load_thumb(&mut self.thumb_cache, p));
                             let title = entry.display_name();
-                            draw_text(
-                                hdc,
-                                &title,
-                                RECT {
-                                    left: icon_r.right + self.scale(8),
-                                    top: card_r.top + self.scale(12),
-                                    right: text_right,
-                                    bottom: card_r.top + self.scale(34),
-                                },
-                                self.fonts.body,
-                                C_TEXT,
-                                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                            );
                             let dims = entry
                                 .image_dims
                                 .map(|(w, h)| format!("{w}\u{00D7}{h}  \u{00B7}  "))
@@ -1740,19 +1935,91 @@ mod app {
                                 format_bytes(entry.size_bytes),
                                 format_relative_time(entry.timestamp_unix, now),
                             );
-                            draw_text(
-                                hdc,
-                                &meta,
-                                RECT {
+                            if let Some(hbmp) = thumb_bmp {
+                                let thumb_r = RECT {
                                     left: text_left,
-                                    top: card_r.bottom - self.scale(24),
-                                    right: card_r.right - self.scale(10),
-                                    bottom: card_r.bottom - self.scale(6),
-                                },
-                                self.fonts.meta,
-                                C_TEXT_DIM,
-                                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                            );
+                                    top: card_r.top + self.scale(12),
+                                    right: text_left + self.scale(64),
+                                    bottom: card_r.top + self.scale(52),
+                                };
+                                draw_round_rect(hdc, thumb_r, self.scale(6), C_BG, Some(C_BORDER));
+                                let inner_r = RECT {
+                                    left: thumb_r.left + 1,
+                                    top: thumb_r.top + 1,
+                                    right: thumb_r.right - 1,
+                                    bottom: thumb_r.bottom - 1,
+                                };
+                                draw_thumb_cover(hdc, inner_r, hbmp, self.scale(5));
+                                let info_left = thumb_r.right + self.scale(10);
+                                draw_text(
+                                    hdc,
+                                    &title,
+                                    RECT {
+                                        left: info_left,
+                                        top: card_r.top + self.scale(12),
+                                        right: text_right,
+                                        bottom: card_r.top + self.scale(34),
+                                    },
+                                    self.fonts.body,
+                                    C_TEXT,
+                                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                                );
+                                draw_text(
+                                    hdc,
+                                    &meta,
+                                    RECT {
+                                        left: info_left,
+                                        top: card_r.bottom - self.scale(26),
+                                        right: card_r.right - self.scale(10),
+                                        bottom: card_r.bottom - self.scale(8),
+                                    },
+                                    self.fonts.meta,
+                                    C_TEXT_DIM,
+                                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                                );
+                            } else {
+                                let icon_r = RECT {
+                                    left: text_left,
+                                    top: card_r.top + self.scale(10),
+                                    right: text_left + self.scale(28),
+                                    bottom: card_r.top + self.scale(38),
+                                };
+                                draw_round_rect(hdc, icon_r, self.scale(6), C_ACCENT_SOFT, None);
+                                draw_text(
+                                    hdc,
+                                    GLYPH_IMAGE,
+                                    icon_r,
+                                    self.fonts.icon_sm,
+                                    C_ACCENT,
+                                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                                );
+                                draw_text(
+                                    hdc,
+                                    &title,
+                                    RECT {
+                                        left: icon_r.right + self.scale(8),
+                                        top: card_r.top + self.scale(12),
+                                        right: text_right,
+                                        bottom: card_r.top + self.scale(34),
+                                    },
+                                    self.fonts.body,
+                                    C_TEXT,
+                                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                                );
+                                draw_text(
+                                    hdc,
+                                    &meta,
+                                    RECT {
+                                        left: text_left,
+                                        top: card_r.bottom - self.scale(24),
+                                        right: card_r.right - self.scale(10),
+                                        bottom: card_r.bottom - self.scale(6),
+                                    },
+                                    self.fonts.meta,
+                                    C_TEXT_DIM,
+                                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                                );
+                            }
                         }
                     }
 
@@ -2061,6 +2328,7 @@ mod app {
             }
             WM_DESTROY => {
                 KillTimer(hwnd, TIMER_POLL_ID);
+                AppState::clear_thumb_cache(&mut state.thumb_cache);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 PostQuitMessage(0);
                 0
@@ -2128,6 +2396,7 @@ mod app {
             height: 490,
             backbuf: Backbuffer::new(),
             fonts: Fonts::new(96),
+            thumb_cache: HashMap::new(),
             clear_rect: RECT::default(),
             close_rect: RECT::default(),
             search_rect: RECT::default(),
@@ -2299,6 +2568,21 @@ mod tests {
         bytes[20..24].copy_from_slice(&1080u32.to_be_bytes());
         assert_eq!(parse_png_dims(&bytes), Some((1920, 1080)));
         assert_eq!(parse_png_dims(&bytes[..10]), None);
+    }
+
+    #[test]
+    fn parse_bmp_header_dimensions() {
+        let mut bytes = [0u8; 26];
+        bytes[0..2].copy_from_slice(b"BM");
+        bytes[18..22].copy_from_slice(&320i32.to_le_bytes());
+        bytes[22..26].copy_from_slice(&200i32.to_le_bytes());
+        assert_eq!(parse_bmp_dims(&bytes), Some((320, 200)));
+
+        // Top-down BMP uses negative height.
+        bytes[22..26].copy_from_slice(&(-180i32).to_le_bytes());
+        assert_eq!(parse_bmp_dims(&bytes), Some((320, 180)));
+
+        assert_eq!(parse_bmp_dims(&bytes[..10]), None);
     }
 
     #[test]

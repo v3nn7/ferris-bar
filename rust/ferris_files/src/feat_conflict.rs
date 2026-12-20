@@ -666,7 +666,7 @@ mod tests {
         let unknown_time = ConflictPrompt::new(
             ConflictEntry::file("raport.pdf", "/src/raport.pdf"),
             ConflictEntry::file("raport.pdf", "/dst/raport.pdf"),
-            |_| true,
+            |n| n == "raport.pdf",
         );
         assert_eq!(unknown_time.is_source_newer(), None);
         assert_eq!(
@@ -774,7 +774,7 @@ mod tests {
             ConflictEntry::file("a.bin", "/d/a.bin")
                 .with_size(10)
                 .with_modified(100),
-            |_| true,
+            |n| n == "a.bin",
         );
         assert_eq!(
             newer_larger.comparison_summary(),
@@ -788,7 +788,7 @@ mod tests {
             ConflictEntry::file("a.bin", "/d/a.bin")
                 .with_size(10)
                 .with_modified(100),
-            |_| true,
+            |n| n == "a.bin",
         );
         assert_eq!(
             older_smaller.comparison_summary(),

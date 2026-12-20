@@ -466,6 +466,7 @@ extern "system" {
     fn OpenClipboard(hWndNewOwner: HWND) -> BOOL;
     fn CloseClipboard() -> BOOL;
     fn EmptyClipboard() -> BOOL;
+    fn GetClipboardData(uFormat: UINT) -> HGLOBAL;
     fn SetClipboardData(uFormat: UINT, hMem: HGLOBAL) -> HGLOBAL;
     fn TrackMouseEvent(lpEventTrack: *mut TRACKMOUSEEVENT) -> BOOL;
     fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
@@ -712,6 +713,38 @@ fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
         SetClipboardData(CF_UNICODETEXT, hmem);
         CloseClipboard();
         true
+    }
+}
+
+fn get_clipboard_text(hwnd: HWND) -> Option<String> {
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return None;
+        }
+        let hmem = GetClipboardData(CF_UNICODETEXT);
+        if hmem.is_null() {
+            CloseClipboard();
+            return None;
+        }
+        let ptr = GlobalLock(hmem) as *const u16;
+        if ptr.is_null() {
+            CloseClipboard();
+            return None;
+        }
+        let mut len = 0usize;
+        while len < 1_048_576 && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        let mut text = String::from_utf16_lossy(slice);
+        GlobalUnlock(hmem);
+        CloseClipboard();
+        text.retain(|c| c != '\r' && c != '\n');
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
     }
 }
 
@@ -1788,6 +1821,8 @@ struct AppState {
     home_drives_open: bool,
     home_recent_open: bool,
     focus: FocusTarget,
+    last_row_click: Option<(usize, std::time::Instant)>,
+    text_sel_all: bool,
     address_input: String,
     new_folder_input: String,
     rename_input: String,
@@ -1826,6 +1861,7 @@ struct AppState {
 
 const FERRIS_NOTE_EXE: &str = r"C:\Users\v3nn7\.config\ferris-bar\ferris-note.exe";
 const FERRIS_VIEW_EXE: &str = r"C:\Users\v3nn7\.config\ferris-bar\ferris-view.exe";
+const FERRIS_PLAY_EXE: &str = r"C:\Users\v3nn7\.config\ferris-bar\ferris-play.exe";
 
 fn preferred_app_for_file(path: &Path) -> Option<&'static str> {
     let file_name = path.file_name()?.to_string_lossy();
@@ -1838,6 +1874,7 @@ fn preferred_app_for_file(path: &Path) -> Option<&'static str> {
         "md" | "txt" | "rs" | "cs" | "json" | "toml" | "yaml" | "yml" | "ini" | "sql" | "log"
         | "ps1" | "bat" | "sh" | "xml" | "csv" => Some(FERRIS_NOTE_EXE),
         "png" | "jpg" | "jpeg" | "bmp" | "gif" | "tif" | "tiff" => Some(FERRIS_VIEW_EXE),
+        "mp4" | "mkv" | "webm" | "avi" | "mov" | "m4v" | "wmv" => Some(FERRIS_PLAY_EXE),
         _ => None,
     }
 }
@@ -1945,6 +1982,8 @@ impl AppState {
             home_drives_open: true,
             home_recent_open: true,
             focus: FocusTarget::FileList,
+            last_row_click: None,
+            text_sel_all: false,
             address_input: String::new(),
             new_folder_input: String::new(),
             rename_input: String::new(),
@@ -5712,7 +5751,18 @@ unsafe extern "system" fn wnd_proc(
                     HitRegion::Row(i) => {
                         app.focus = FocusTarget::FileList;
                         app.tab_mut().selected_idx = Some(i);
-                        app.repaint();
+                        let now = std::time::Instant::now();
+                        let is_dbl = matches!(
+                            app.last_row_click,
+                            Some((prev, ts)) if prev == i && now.duration_since(ts).as_millis() <= 500
+                        );
+                        if is_dbl {
+                            app.last_row_click = None;
+                            app.open_entry(i);
+                        } else {
+                            app.last_row_click = Some((i, now));
+                            app.repaint();
+                        }
                     }
                     HitRegion::WinMin => {
                         ShowWindow(app.hwnd, SW_MINIMIZE);
@@ -5793,6 +5843,7 @@ unsafe extern "system" fn wnd_proc(
                 let x = (lparam & 0xFFFF) as i16 as i32;
                 let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
                 if let HitRegion::Row(i) = app.hit_test(x, y) {
+                    app.last_row_click = None;
                     app.tab_mut().selected_idx = Some(i);
                     app.open_entry(i);
                 }
@@ -5869,22 +5920,115 @@ unsafe extern "system" fn wnd_proc(
                             app.repaint();
                             return 0;
                         }
-                        0x43 if app.focus == FocusTarget::FileList => {
+                        0x41 if app.focus != FocusTarget::FileList => {
+                            // Ctrl+A: select all in custom text input
+                            app.text_sel_all = true;
+                            app.repaint();
+                            return 0;
+                        }
+                        0x43 => {
                             // Ctrl+C
                             app.context_menu = None;
-                            app.cmd_copy();
+                            if app.focus == FocusTarget::FileList {
+                                app.cmd_copy();
+                            } else {
+                                let txt = match app.focus {
+                                    FocusTarget::AddressBar => app.address_input.clone(),
+                                    FocusTarget::Search => app.tab().search.clone(),
+                                    FocusTarget::NewFolder => app.new_folder_input.clone(),
+                                    FocusTarget::Rename => app.rename_input.clone(),
+                                    FocusTarget::FileList => String::new(),
+                                };
+                                if !txt.is_empty() {
+                                    copy_text_to_clipboard(hwnd, &txt);
+                                }
+                            }
                             return 0;
                         }
-                        0x58 if app.focus == FocusTarget::FileList => {
+                        0x58 => {
                             // Ctrl+X
                             app.context_menu = None;
-                            app.cmd_cut();
+                            if app.focus == FocusTarget::FileList {
+                                app.cmd_cut();
+                            } else {
+                                let txt = match app.focus {
+                                    FocusTarget::AddressBar => std::mem::take(&mut app.address_input),
+                                    FocusTarget::Search => {
+                                        let tab = app.tab_mut();
+                                        let s = std::mem::take(&mut tab.search);
+                                        tab.apply_filter_and_sort(None);
+                                        s
+                                    }
+                                    FocusTarget::NewFolder => std::mem::take(&mut app.new_folder_input),
+                                    FocusTarget::Rename => {
+                                        app.rename_error = None;
+                                        std::mem::take(&mut app.rename_input)
+                                    }
+                                    FocusTarget::FileList => String::new(),
+                                };
+                                app.text_sel_all = false;
+                                if !txt.is_empty() {
+                                    copy_text_to_clipboard(hwnd, &txt);
+                                }
+                                app.repaint();
+                            }
                             return 0;
                         }
-                        0x56 if app.focus == FocusTarget::FileList => {
+                        0x08 if app.focus != FocusTarget::FileList => {
+                            // Ctrl+Backspace: clear active input
+                            app.text_sel_all = false;
+                            match app.focus {
+                                FocusTarget::AddressBar => app.address_input.clear(),
+                                FocusTarget::Search => {
+                                    let tab = app.tab_mut();
+                                    tab.search.clear();
+                                    tab.apply_filter_and_sort(None);
+                                }
+                                FocusTarget::NewFolder => app.new_folder_input.clear(),
+                                FocusTarget::Rename => {
+                                    app.rename_input.clear();
+                                    app.rename_error = None;
+                                }
+                                FocusTarget::FileList => {}
+                            }
+                            app.repaint();
+                            return 0;
+                        }
+                        0x56 => {
                             // Ctrl+V
                             app.context_menu = None;
-                            app.cmd_paste();
+                            if app.focus == FocusTarget::FileList {
+                                app.cmd_paste();
+                            } else if let Some(text) = get_clipboard_text(hwnd) {
+                                let replace = app.text_sel_all;
+                                app.text_sel_all = false;
+                                match app.focus {
+                                    FocusTarget::AddressBar => {
+                                        if replace { app.address_input.clear(); }
+                                        app.address_input.push_str(&text);
+                                        app.repaint();
+                                    }
+                                    FocusTarget::Search => {
+                                        let tab = app.tab_mut();
+                                        if replace { tab.search.clear(); }
+                                        tab.search.push_str(&text);
+                                        tab.apply_filter_and_sort(None);
+                                        app.repaint();
+                                    }
+                                    FocusTarget::NewFolder => {
+                                        if replace { app.new_folder_input.clear(); }
+                                        app.new_folder_input.push_str(&text);
+                                        app.repaint();
+                                    }
+                                    FocusTarget::Rename => {
+                                        if replace { app.rename_input.clear(); }
+                                        app.rename_input.push_str(&text);
+                                        app.rename_error = None;
+                                        app.repaint();
+                                    }
+                                    FocusTarget::FileList => unreachable!(),
+                                }
+                            }
                             return 0;
                         }
                         _ => {}
@@ -6478,6 +6622,13 @@ mod tests {
                 preferred_app_for_file(Path::new(name)),
                 Some(FERRIS_VIEW_EXE),
                 "expected ferris-view for {name}"
+            );
+        }
+        for name in ["a.mp4", "b.MKV", "c.webm", "d.avi", "e.MOV", "f.m4v", "g.wmv"] {
+            assert_eq!(
+                preferred_app_for_file(Path::new(name)),
+                Some(FERRIS_PLAY_EXE),
+                "expected ferris-play for {name}"
             );
         }
         assert_eq!(preferred_app_for_file(Path::new("setup.exe")), None);

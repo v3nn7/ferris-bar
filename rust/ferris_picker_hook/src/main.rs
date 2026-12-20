@@ -267,6 +267,88 @@ pub fn resolve_picker_path(hook_exe: &Path) -> PathBuf {
     PathBuf::from("ferris-picker.exe")
 }
 
+/// Resolves `ferris-files.exe` sibling to the running hook executable.
+pub fn resolve_files_path(hook_exe: &Path) -> PathBuf {
+    if let Some(dir) = hook_exe.parent() {
+        let candidate = dir.join("ferris-files.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(r"C:\Users\v3nn7\.config\ferris-bar\ferris-files.exe")
+}
+
+/// Extracts the folder path from an Explorer `ToolbarWindow32` address bar text
+/// (e.g. `"Adres: C:\Users\a\Downloads"` or `"Address: C:\Users\a\Downloads"`).
+pub fn extract_explorer_path_from_address_text(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    for prefix in ["Address: ", "Adres: ", "Adresse: ", "Dirección: "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let candidate = rest.trim();
+            if !candidate.is_empty() {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Maps a File Explorer window title (e.g. `"Pobrane - Eksplorator plików"`) to a
+/// filesystem path relative to `user_profile`, or returns the stripped title if it
+/// is already an existing directory.
+pub fn map_explorer_title_to_path(title: &str, user_profile: &str) -> Option<PathBuf> {
+    let mut base = title.trim();
+    for suffix in [
+        " - File Explorer",
+        " - Eksplorator plików",
+        " - Explorador de archivos",
+        " - Explorateur de fichiers",
+        " - Datei-Explorer",
+    ] {
+        if let Some(stripped) = base.strip_suffix(suffix) {
+            base = stripped.trim();
+            break;
+        }
+    }
+
+    if base.is_empty() {
+        return None;
+    }
+
+    let profile = Path::new(user_profile);
+    let mapped = match base.to_lowercase().as_str() {
+        "pobrane" | "downloads" => Some(profile.join("Downloads")),
+        "pulpit" | "desktop" => Some(profile.join("Desktop")),
+        "dokumenty" | "documents" => Some(profile.join("Documents")),
+        "obrazy" | "pictures" => Some(profile.join("Pictures")),
+        "muzyka" | "music" => Some(profile.join("Music")),
+        "wideo" | "videos" => Some(profile.join("Videos")),
+        _ => None,
+    };
+
+    if mapped.is_some() {
+        return mapped;
+    }
+
+    let direct = PathBuf::from(base);
+    if direct.is_dir() {
+        return Some(direct);
+    }
+
+    None
+}
+
+/// Final fallback folder when neither the address bar nor the title resolved.
+pub fn default_explorer_fallback(user_profile: &str) -> PathBuf {
+    let profile = PathBuf::from(user_profile);
+    let downloads = profile.join("Downloads");
+    if downloads.is_dir() {
+        downloads
+    } else {
+        profile
+    }
+}
+
 /// Extracts the first non-empty trimmed path line from `ferris-picker.exe` stdout.
 pub fn clean_picker_stdout(raw: &str) -> Option<String> {
     raw.lines()
@@ -335,8 +417,23 @@ mod win32 {
 
     pub const SW_HIDE: i32 = 0;
     pub const SW_SHOW: i32 = 5;
+    pub const SWP_NOSIZE: UINT = 0x0001;
+    pub const SWP_NOZORDER: UINT = 0x0004;
+    pub const SWP_NOACTIVATE: UINT = 0x0010;
+    pub const SWP_HIDEWINDOW: UINT = 0x0080;
+    pub const SWP_SHOWWINDOW: UINT = 0x0040;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct RECT {
+        pub left: LONG,
+        pub top: LONG,
+        pub right: LONG,
+        pub bottom: LONG,
+    }
 
     pub const WM_SETTEXT: UINT = 0x000C;
+    pub const WM_CLOSE: UINT = 0x0010;
     pub const BM_CLICK: UINT = 0x00F5;
 
     pub const GWL_STYLE: i32 = -16;
@@ -402,9 +499,12 @@ mod win32 {
         pub fn GetWindowLongW(hWnd: HWND, nIndex: i32) -> LONG;
         pub fn IsWindow(hWnd: HWND) -> BOOL;
         pub fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> BOOL;
+        pub fn SetWindowPos(hWnd: HWND, hWndInsertAfter: HWND, X: i32, Y: i32, cx: i32, cy: i32, uFlags: UINT) -> BOOL;
+        pub fn GetWindowRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
         pub fn SetForegroundWindow(hWnd: HWND) -> BOOL;
         pub fn EnumChildWindows(hWndParent: HWND, lpEnumFunc: WNDENUMPROC, lParam: LPARAM) -> BOOL;
         pub fn SendMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
+        pub fn PostMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> BOOL;
     }
 
     pub fn to_wide(s: &str) -> Vec<u16> {
@@ -552,12 +652,115 @@ mod win32 {
         })
     }
 
-    fn restore_dialog(hwnd_val: isize) {
+    pub fn files_exe_path() -> &'static PathBuf {
+        static PATH: OnceLock<PathBuf> = OnceLock::new();
+        PATH.get_or_init(|| {
+            let current = env::current_exe().unwrap_or_default();
+            resolve_files_path(&current)
+        })
+    }
+
+    unsafe extern "system" fn enum_explorer_address_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let out = &mut *(lparam as *mut Option<String>);
+        if get_class_name(hwnd).eq_ignore_ascii_case("ToolbarWindow32") {
+            let text = get_window_text(hwnd);
+            if let Some(path) = extract_explorer_path_from_address_text(&text) {
+                *out = Some(path);
+                return 0;
+            }
+        }
+        1
+    }
+
+    pub fn collect_explorer_address(hwnd: HWND) -> Option<String> {
+        let mut found: Option<String> = None;
+        unsafe {
+            EnumChildWindows(
+                hwnd,
+                Some(enum_explorer_address_proc),
+                (&mut found as *mut Option<String>) as LPARAM,
+            );
+        }
+        found
+    }
+
+    fn handle_explorer_on_worker(hwnd_val: isize) {
+        let hwnd = hwnd_val as HWND;
+        hide_dialog_hard(hwnd);
+
+        let user_profile = env::var("USERPROFILE").unwrap_or_default();
+        let mut resolved = collect_explorer_address(hwnd).map(PathBuf::from);
+
+        if resolved.is_none() {
+            // Brief retry in case Explorer populates ToolbarWindow32 slightly after EVENT_OBJECT_SHOW.
+            for _ in 0..4 {
+                thread::sleep(Duration::from_millis(40));
+                if unsafe { IsWindow(hwnd) } == 0 {
+                    return;
+                }
+                hide_dialog_hard(hwnd);
+                if let Some(addr) = collect_explorer_address(hwnd) {
+                    resolved = Some(PathBuf::from(addr));
+                    break;
+                }
+            }
+        }
+
+        let target_dir = resolved
+            .or_else(|| {
+                let title = get_window_text(hwnd);
+                map_explorer_title_to_path(&title, &user_profile)
+            })
+            .unwrap_or_else(|| default_explorer_fallback(&user_profile));
+
+        if unsafe { IsWindow(hwnd) } != 0 {
+            unsafe {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+
+        let files_exe = files_exe_path();
+        let mut cmd = Command::new(files_exe);
+        cmd.arg(&target_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let _ = cmd.spawn();
+    }
+
+    fn restore_dialog(hwnd_val: isize, orig_pos: Option<(i32, i32)>) {
         let hwnd = hwnd_val as HWND;
         unsafe {
             if IsWindow(hwnd) != 0 {
+                if let Some((x, y)) = orig_pos {
+                    SetWindowPos(hwnd, ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW);
+                }
                 ShowWindow(hwnd, SW_SHOW);
                 SetForegroundWindow(hwnd);
+            }
+        }
+    }
+
+    fn hide_dialog_hard(dlg_hwnd: HWND) {
+        unsafe {
+            if IsWindow(dlg_hwnd) != 0 {
+                SetWindowPos(
+                    dlg_hwnd,
+                    ptr::null_mut(),
+                    -32000,
+                    -32000,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+                );
+                ShowWindow(dlg_hwnd, SW_HIDE);
             }
         }
     }
@@ -570,10 +773,16 @@ mod win32 {
         let dlg_hwnd = dlg_hwnd_val as HWND;
         let ok_hwnd = matched.ok_button_hwnd as HWND;
 
-        // Hide the native #32770 dialog immediately.
-        unsafe {
-            ShowWindow(dlg_hwnd, SW_HIDE);
-        }
+        // Capture original position so Cancel restores cleanly, then hide + park off-screen.
+        let orig_pos = unsafe {
+            let mut rc = RECT::default();
+            if GetWindowRect(dlg_hwnd, &mut rc) != 0 && rc.left > -10000 && rc.top > -10000 {
+                Some((rc.left, rc.top))
+            } else {
+                None
+            }
+        };
+        hide_dialog_hard(dlg_hwnd);
 
         let picker_exe = picker_exe_path();
         let args = picker_args(matched.kind, &title);
@@ -590,7 +799,24 @@ mod win32 {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let selected = match cmd.output() {
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(_) => {
+                restore_dialog(dlg_hwnd_val, orig_pos);
+                return;
+            }
+        };
+
+        // Re-assert hide briefly in case IFileOpenDialog calls SW_SHOW after EVENT_OBJECT_SHOW.
+        for delay_ms in [60u64, 140, 260] {
+            thread::sleep(std::time::Duration::from_millis(delay_ms));
+            if let Ok(Some(_)) = child.try_wait() {
+                break;
+            }
+            hide_dialog_hard(dlg_hwnd);
+        }
+
+        let selected = match child.wait_with_output() {
             Ok(out) if out.status.success() => {
                 let raw = String::from_utf8_lossy(&out.stdout);
                 clean_picker_stdout(&raw)
@@ -604,7 +830,7 @@ mod win32 {
         }
 
         let Some(path) = selected else {
-            restore_dialog(dlg_hwnd_val);
+            restore_dialog(dlg_hwnd_val, orig_pos);
             return;
         };
 
@@ -614,13 +840,13 @@ mod win32 {
             .or_else(|| select_filename_edit(&collect_controls(dlg_hwnd)));
 
         let Some(edit_val) = edit_hwnd_val else {
-            restore_dialog(dlg_hwnd_val);
+            restore_dialog(dlg_hwnd_val, orig_pos);
             return;
         };
 
         let edit_hwnd = edit_val as HWND;
         if unsafe { IsWindow(edit_hwnd) == 0 || IsWindow(ok_hwnd) == 0 } {
-            restore_dialog(dlg_hwnd_val);
+            restore_dialog(dlg_hwnd_val, orig_pos);
             return;
         }
 
@@ -638,7 +864,7 @@ mod win32 {
         // Wait briefly to confirm the dialog closed; if it rejected the input, restore it.
         thread::sleep(Duration::from_millis(250));
         if unsafe { IsWindow(dlg_hwnd) } != 0 {
-            restore_dialog(dlg_hwnd_val);
+            restore_dialog(dlg_hwnd_val, orig_pos);
         }
     }
 
@@ -659,7 +885,10 @@ mod win32 {
             return;
         }
 
-        if get_class_name(hwnd) != "#32770" {
+        let class_name = get_class_name(hwnd);
+        let is_dialog = class_name == "#32770";
+        let is_explorer = class_name == "CabinetWClass";
+        if !is_dialog && !is_explorer {
             return;
         }
 
@@ -677,6 +906,26 @@ mod win32 {
             if seen.contains(&hwnd_val) {
                 return;
             }
+        }
+
+        if is_explorer {
+            // Mark seen before hiding/spawning so we never fire twice for the same window.
+            {
+                let Ok(mut seen) = seen_set().lock() else {
+                    return;
+                };
+                if seen.len() > 256 {
+                    seen.retain(|&h| IsWindow(h as HWND) != 0);
+                }
+                if !seen.insert(hwnd_val) {
+                    return;
+                }
+            }
+
+            thread::spawn(move || {
+                handle_explorer_on_worker(hwnd_val);
+            });
+            return;
         }
 
         // Ignore ferris-* processes (and fail safe if process image cannot be queried).
@@ -722,8 +971,9 @@ mod win32 {
             return;
         }
 
-        // Warm up picker path resolution once.
+        // Warm up executable path resolutions once.
         let _ = picker_exe_path();
+        let _ = files_exe_path();
 
         let hook = unsafe {
             SetWinEventHook(
@@ -915,5 +1165,56 @@ mod tests {
             Some("C:\\Users\\test\\file.txt".to_string())
         );
         assert_eq!(clean_picker_stdout("  \n  "), None);
+    }
+
+    #[test]
+    fn extract_explorer_path_from_address_text_polish_and_english() {
+        assert_eq!(
+            extract_explorer_path_from_address_text(r"Adres: C:\Users\a\Downloads"),
+            Some(r"C:\Users\a\Downloads".to_string())
+        );
+        assert_eq!(
+            extract_explorer_path_from_address_text(r"Address: C:\Users\a\Downloads"),
+            Some(r"C:\Users\a\Downloads".to_string())
+        );
+        assert_eq!(
+            extract_explorer_path_from_address_text(r"  Adres:   D:\Projects\ferris  "),
+            Some(r"D:\Projects\ferris".to_string())
+        );
+        assert_eq!(extract_explorer_path_from_address_text("Address:   "), None);
+        assert_eq!(extract_explorer_path_from_address_text("Downloads"), None);
+    }
+
+    #[test]
+    fn map_explorer_title_to_path_maps_known_polish_and_english_folders() {
+        let profile = r"C:\Users\testuser";
+        assert_eq!(
+            map_explorer_title_to_path("Pobrane - Eksplorator plików", profile),
+            Some(PathBuf::from(profile).join("Downloads"))
+        );
+        assert_eq!(
+            map_explorer_title_to_path("Downloads - File Explorer", profile),
+            Some(PathBuf::from(profile).join("Downloads"))
+        );
+        assert_eq!(
+            map_explorer_title_to_path("Pulpit - Eksplorator plików", profile),
+            Some(PathBuf::from(profile).join("Desktop"))
+        );
+        assert_eq!(
+            map_explorer_title_to_path("Dokumenty - File Explorer", profile),
+            Some(PathBuf::from(profile).join("Documents"))
+        );
+        assert_eq!(
+            map_explorer_title_to_path("Obrazy - Eksplorator plików", profile),
+            Some(PathBuf::from(profile).join("Pictures"))
+        );
+        assert_eq!(
+            map_explorer_title_to_path("Muzyka - Eksplorator plików", profile),
+            Some(PathBuf::from(profile).join("Music"))
+        );
+        assert_eq!(
+            map_explorer_title_to_path("Wideo - Eksplorator plików", profile),
+            Some(PathBuf::from(profile).join("Videos"))
+        );
     }
 }

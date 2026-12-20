@@ -172,6 +172,7 @@ const SWP_SHOWWINDOW: UINT = 0x0040;
 const SWP_HIDEWINDOW: UINT = 0x0080;
 
 const SMTO_ABORTIFHUNG: UINT = 0x0002;
+const PROCESS_TERMINATE: DWORD = 0x0001;
 const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
 const TH32CS_SNAPPROCESS: DWORD = 0x0000_0002;
 const INVALID_HANDLE_VALUE: HANDLE = -1;
@@ -216,6 +217,7 @@ const CMD_LAUNCH: usize = 1001;
 const CMD_RESTORE: usize = 1002;
 const CMD_MINIMIZE: usize = 1003;
 const CMD_CLOSE: usize = 1004;
+const CMD_KILL: usize = 1005;
 
 // Chevron popup menu IDs
 const MENU_SETTINGS: usize = 2001;
@@ -539,6 +541,73 @@ extern "system" {
     fn GetAsyncKeyState(vkey: i32) -> i16;
     fn GetDC(hwnd: HWND) -> HDC;
     fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
+    fn SystemParametersInfoW(ui_action: UINT, ui_param: UINT, pv_param: *mut c_void, f_win_ini: UINT) -> BOOL;
+}
+
+#[repr(C)]
+struct MINIMIZEDMETRICS {
+    cb_size: UINT,
+    i_width: i32,
+    i_horz_gap: i32,
+    i_vert_gap: i32,
+    i_arrange: i32,
+}
+
+const SPI_GETMINIMIZEDMETRICS: UINT = 0x002B;
+const SPI_SETMINIMIZEDMETRICS: UINT = 0x002C;
+const ARW_HIDE: i32 = 0x0008;
+
+fn kill_stray_explorer() {
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap == 0 {
+            return;
+        }
+        let mut pe: PROCESSENTRY32W = zeroed();
+        pe.dw_size = size_of::<PROCESSENTRY32W>() as DWORD;
+        if Process32FirstW(snap, &mut pe) != 0 {
+            loop {
+                let len = pe.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(pe.sz_exe_file.len());
+                let name = String::from_utf16_lossy(&pe.sz_exe_file[..len]);
+                if name.eq_ignore_ascii_case("explorer.exe") && pe.th32_process_id != 0 {
+                    let h = OpenProcess(PROCESS_TERMINATE, 0, pe.th32_process_id);
+                    if h != 0 {
+                        TerminateProcess(h, 0);
+                        CloseHandle(h);
+                    }
+                }
+                if Process32NextW(snap, &mut pe) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+}
+
+fn hide_minimized_titlebars() {
+    unsafe {
+        let mut mm = MINIMIZEDMETRICS {
+            cb_size: size_of::<MINIMIZEDMETRICS>() as UINT,
+            i_width: 154,
+            i_horz_gap: 0,
+            i_vert_gap: 0,
+            i_arrange: ARW_HIDE,
+        };
+        let _ = SystemParametersInfoW(
+            SPI_GETMINIMIZEDMETRICS,
+            mm.cb_size,
+            (&mut mm as *mut MINIMIZEDMETRICS).cast(),
+            0,
+        );
+        mm.i_arrange = ARW_HIDE;
+        let _ = SystemParametersInfoW(
+            SPI_SETMINIMIZEDMETRICS,
+            mm.cb_size,
+            (&mut mm as *mut MINIMIZEDMETRICS).cast(),
+            0,
+        );
+    }
 }
 
 #[link(name = "gdi32")]
@@ -659,6 +728,7 @@ extern "system" {
     fn GetLastError() -> DWORD;
     fn CloseHandle(h: HANDLE) -> BOOL;
     fn OpenProcess(access: DWORD, inherit: BOOL, pid: DWORD) -> HANDLE;
+    fn TerminateProcess(proc_h: HANDLE, exit_code: UINT) -> BOOL;
     fn QueryFullProcessImageNameW(proc_h: HANDLE, flags: DWORD, buf: *mut u16, size: *mut DWORD) -> BOOL;
     fn GetCurrentProcessId() -> DWORD;
     fn GetLocalTime(st: *mut SYSTEMTIME);
@@ -2552,6 +2622,8 @@ fn register_and_position_appbar(state: &mut AppState) {
             if !state.appbar_registered {
                 SHAppBarMessage(ABM_NEW, &mut abd);
                 state.appbar_registered = true;
+                hide_minimized_titlebars();
+                kill_stray_explorer();
             }
             abd.u_edge = ABE_BOTTOM;
             abd.rc = bar;
@@ -2683,10 +2755,12 @@ fn show_group_context_menu(state: &AppState, idx: usize) {
             let r_s = to_wide("Przywróć");
             let m_s = to_wide("Minimalizuj");
             let c_s = to_wide("Zamknij okno");
+            let k_s = to_wide("Zabij proces");
             AppendMenuW(menu, MF_STRING, CMD_RESTORE, r_s.as_ptr());
             AppendMenuW(menu, MF_STRING, CMD_MINIMIZE, m_s.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             AppendMenuW(menu, MF_STRING, CMD_CLOSE, c_s.as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_KILL, k_s.as_ptr());
             let _ = w;
         }
         let mut pt = POINT::default();
@@ -2721,9 +2795,24 @@ fn show_group_context_menu(state: &AppState, idx: usize) {
                 }
             }
             CMD_CLOSE => {
-                let target = g.active_hwnd().or_else(|| g.windows.first().map(|w| w.hwnd));
-                if let Some(h) = target {
-                    PostMessageW(h, WM_CLOSE, 0, 0);
+                for w in &g.windows {
+                    PostMessageW(w.hwnd, WM_CLOSE, 0, 0);
+                }
+            }
+            CMD_KILL => {
+                let self_pid = GetCurrentProcessId();
+                let mut seen: Vec<DWORD> = Vec::new();
+                for w in &g.windows {
+                    let mut pid: DWORD = 0;
+                    GetWindowThreadProcessId(w.hwnd, &mut pid);
+                    if pid != 0 && pid != self_pid && !seen.contains(&pid) {
+                        seen.push(pid);
+                        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                        if h != 0 {
+                            TerminateProcess(h, 1);
+                            CloseHandle(h);
+                        }
+                    }
                 }
             }
             _ => {}

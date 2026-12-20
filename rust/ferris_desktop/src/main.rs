@@ -65,7 +65,11 @@ type HFONT = *mut c_void;
 type HGDIOBJ = *mut c_void;
 type HKEY = *mut c_void;
 
+type HMONITOR = *mut c_void;
+
 type WNDPROC = Option<unsafe extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> LRESULT>;
+type MONITORENUMPROC =
+    Option<unsafe extern "system" fn(HMONITOR, HDC, *mut RECT, LPARAM) -> BOOL>;
 
 const CS_DBLCLKS: UINT = 0x0008;
 const CS_HREDRAW: UINT = 0x0002;
@@ -87,6 +91,10 @@ const SWP_NOACTIVATE: UINT = 0x0010;
 
 const SM_CXSCREEN: i32 = 0;
 const SM_CYSCREEN: i32 = 1;
+const SM_XVIRTUALSCREEN: i32 = 76;
+const SM_YVIRTUALSCREEN: i32 = 77;
+const SM_CXVIRTUALSCREEN: i32 = 78;
+const SM_CYVIRTUALSCREEN: i32 = 79;
 
 const SPI_GETWORKAREA: UINT = 0x0030;
 const SPI_GETDESKWALLPAPER: UINT = 0x0073;
@@ -362,6 +370,12 @@ extern "system" {
     fn DestroyIcon(h_icon: HICON) -> BOOL;
     fn DrawTextW(hdc: HDC, text: *const u16, count: i32, rect: *mut RECT, format: UINT) -> i32;
     fn SetProcessDPIAware() -> BOOL;
+    fn EnumDisplayMonitors(
+        hdc: HDC,
+        lprc_clip: *const RECT,
+        lpfn_enum: MONITORENUMPROC,
+        dw_data: LPARAM,
+    ) -> BOOL;
 }
 
 #[link(name = "gdi32")]
@@ -601,7 +615,80 @@ fn compute_work_rect(screen_w: i32, screen_h: i32, raw_work: Option<RECT>) -> RE
     work
 }
 
-fn get_work_rect(screen_w: i32, screen_h: i32) -> RECT {
+fn translate_rect_to_client(r: &RECT, vx: i32, vy: i32) -> RECT {
+    RECT {
+        left: r.left - vx,
+        top: r.top - vy,
+        right: r.right - vx,
+        bottom: r.bottom - vy,
+    }
+}
+
+fn monitor_client_rects(vx: i32, vy: i32, vw: i32, vh: i32, raw_monitors: &[RECT]) -> Vec<RECT> {
+    let mut out: Vec<RECT> = raw_monitors
+        .iter()
+        .filter(|r| r.right > r.left && r.bottom > r.top)
+        .map(|r| translate_rect_to_client(r, vx, vy))
+        .collect();
+    if out.is_empty() {
+        out.push(RECT {
+            left: 0,
+            top: 0,
+            right: vw,
+            bottom: vh,
+        });
+    }
+    out
+}
+
+fn get_virtual_screen_bounds() -> (i32, i32, i32, i32) {
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if vw > 0 && vh > 0 {
+            (vx, vy, vw.max(200), vh.max(200))
+        } else {
+            (
+                0,
+                0,
+                GetSystemMetrics(SM_CXSCREEN).max(200),
+                GetSystemMetrics(SM_CYSCREEN).max(200),
+            )
+        }
+    }
+}
+
+unsafe extern "system" fn enum_monitor_cb(
+    _hmon: HMONITOR,
+    _hdc: HDC,
+    lprc: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    if !lprc.is_null() && lparam != 0 {
+        let list = &mut *(lparam as *mut Vec<RECT>);
+        list.push(*lprc);
+    }
+    1
+}
+
+fn get_monitor_client_rects(vx: i32, vy: i32, vw: i32, vh: i32) -> Vec<RECT> {
+    let mut raw: Vec<RECT> = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            null_mut(),
+            null(),
+            Some(enum_monitor_cb),
+            &mut raw as *mut Vec<RECT> as LPARAM,
+        );
+    }
+    monitor_client_rects(vx, vy, vw, vh, &raw)
+}
+
+fn get_work_rect(vx: i32, vy: i32) -> RECT {
+    let primary_w = unsafe { GetSystemMetrics(SM_CXSCREEN).max(200) };
+    let primary_h = unsafe { GetSystemMetrics(SM_CYSCREEN).max(200) };
     let mut rc = RECT::default();
     let ok = unsafe {
         SystemParametersInfoW(
@@ -612,7 +699,8 @@ fn get_work_rect(screen_w: i32, screen_h: i32) -> RECT {
         )
     };
     let raw = if ok != 0 { Some(rc) } else { None };
-    compute_work_rect(screen_w, screen_h, raw)
+    let screen_work = compute_work_rect(primary_w, primary_h, raw);
+    translate_rect_to_client(&screen_work, vx, vy)
 }
 
 #[cfg(test)]
@@ -967,13 +1055,15 @@ fn resolve_wallpaper_path() -> Option<String> {
         .or_else(transcoded_wallpaper_path)
 }
 
-fn load_wallpaper_surface(w: i32, h: i32) -> DibSurface {
+fn load_wallpaper_surface(vx: i32, vy: i32, w: i32, h: i32) -> DibSurface {
     let mut surface = DibSurface::new(w, h).expect("create wallpaper DIB");
     surface.fill_rgb(FALLBACK_BG_R, FALLBACK_BG_G, FALLBACK_BG_B);
 
     let Some(path) = resolve_wallpaper_path() else {
         return surface;
     };
+
+    let monitors = get_monitor_client_rects(vx, vy, w, h);
 
     unsafe {
         let mut token: usize = 0;
@@ -997,27 +1087,35 @@ fn load_wallpaper_surface(w: i32, h: i32) -> DibSurface {
                 && src_w > 0
                 && src_h > 0
             {
-                let (sx, sy, sw, sh) = compute_cover_crop_rect(src_w, src_h, w as u32, h as u32);
                 let mut g: *mut c_void = null_mut();
                 if GdipCreateFromHDC(surface.hdc, &mut g) == 0 && !g.is_null() {
                     GdipSetInterpolationMode(g, INTERPOLATION_MODE_HIGH_QUALITY_BICUBIC);
                     GdipSetPixelOffsetMode(g, PIXEL_OFFSET_MODE_HALF);
-                    GdipDrawImageRectRectI(
-                        g,
-                        img,
-                        0,
-                        0,
-                        w,
-                        h,
-                        sx,
-                        sy,
-                        sw,
-                        sh,
-                        UNIT_PIXEL,
-                        null(),
-                        null(),
-                        null_mut(),
-                    );
+                    for mon in &monitors {
+                        let mw = mon.right - mon.left;
+                        let mh = mon.bottom - mon.top;
+                        if mw <= 0 || mh <= 0 {
+                            continue;
+                        }
+                        let (sx, sy, sw, sh) =
+                            compute_cover_crop_rect(src_w, src_h, mw as u32, mh as u32);
+                        GdipDrawImageRectRectI(
+                            g,
+                            img,
+                            mon.left,
+                            mon.top,
+                            mw,
+                            mh,
+                            sx,
+                            sy,
+                            sw,
+                            sh,
+                            UNIT_PIXEL,
+                            null(),
+                            null(),
+                            null_mut(),
+                        );
+                    }
                     GdipDeleteGraphics(g);
                 }
             }
@@ -1294,6 +1392,8 @@ fn should_draw_marquee(mr: &RECT) -> bool {
 
 struct AppState {
     hwnd: HWND,
+    origin_x: i32,
+    origin_y: i32,
     screen_w: i32,
     screen_h: i32,
     wallpaper: DibSurface,
@@ -1323,15 +1423,16 @@ fn is_ctrl_down() -> bool {
 }
 
 fn relayout_items(state: &mut AppState) {
-    let work = get_work_rect(state.screen_w, state.screen_h);
+    let work = get_work_rect(state.origin_x, state.origin_y);
     for (i, item) in state.items.iter_mut().enumerate() {
         item.tile_rect = compute_tile_rect_in_work(i, &work);
     }
 }
 
 fn refresh_all(state: &mut AppState) {
-    let work = get_work_rect(state.screen_w, state.screen_h);
-    state.wallpaper = load_wallpaper_surface(state.screen_w, state.screen_h);
+    let work = get_work_rect(state.origin_x, state.origin_y);
+    state.wallpaper =
+        load_wallpaper_surface(state.origin_x, state.origin_y, state.screen_w, state.screen_h);
     let needs_backbuf = !matches!(
         state.backbuf.as_ref(),
         Some(b) if b.w == state.screen_w && b.h == state.screen_h
@@ -1346,7 +1447,7 @@ fn refresh_all(state: &mut AppState) {
     state.marquee_base_selection.clear();
     state.backbuf_dirty = true;
     state.gpu_scene_uploaded = false;
-    if state.d2d.is_none() {
+    if gpu_enabled() && state.d2d.is_none() {
         state.d2d = gpu_d2d::D2dRenderer::new(state.hwnd, state.screen_w as u32, state.screen_h as u32);
     }
     unsafe {
@@ -1354,8 +1455,12 @@ fn refresh_all(state: &mut AppState) {
     }
 }
 
+fn gpu_enabled() -> bool {
+    std::env::args().any(|a| a == "--gpu")
+}
+
 fn refresh_icons_only(state: &mut AppState) {
-    let work = get_work_rect(state.screen_w, state.screen_h);
+    let work = get_work_rect(state.origin_x, state.origin_y);
     destroy_item_icons(&mut state.items);
     state.items = load_desktop_items(&work);
     state.selected.clear();
@@ -1367,7 +1472,8 @@ fn refresh_icons_only(state: &mut AppState) {
 }
 
 fn refresh_wallpaper_only(state: &mut AppState) {
-    state.wallpaper = load_wallpaper_surface(state.screen_w, state.screen_h);
+    state.wallpaper =
+        load_wallpaper_surface(state.origin_x, state.origin_y, state.screen_w, state.screen_h);
     let needs_backbuf = !matches!(
         state.backbuf.as_ref(),
         Some(b) if b.w == state.screen_w && b.h == state.screen_h
@@ -1763,12 +1869,13 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DISPLAYCHANGE => {
             with_state_mut(|state| {
-                let w = GetSystemMetrics(SM_CXSCREEN).max(200);
-                let h = GetSystemMetrics(SM_CYSCREEN).max(200);
+                let (vx, vy, w, h) = get_virtual_screen_bounds();
+                state.origin_x = vx;
+                state.origin_y = vy;
                 state.screen_w = w;
                 state.screen_h = h;
-                SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, w, h, SWP_NOACTIVATE);
-                state.wallpaper = load_wallpaper_surface(w, h);
+                SetWindowPos(hwnd, HWND_BOTTOM, vx, vy, w, h, SWP_NOACTIVATE);
+                state.wallpaper = load_wallpaper_surface(vx, vy, w, h);
                 state.backbuf = DibSurface::new(w, h);
                 state.backbuf_dirty = true;
                 state.gpu_scene_uploaded = false;
@@ -1776,7 +1883,7 @@ unsafe extern "system" fn wnd_proc(
                     if !d2d.resize(w as u32, h as u32) {
                         state.d2d = None;
                     }
-                } else {
+                } else if gpu_enabled() {
                     state.d2d = gpu_d2d::D2dRenderer::new(hwnd, w as u32, h as u32);
                 }
                 relayout_items(state);
@@ -1849,16 +1956,15 @@ fn main() {
             return;
         }
 
-        let screen_w = GetSystemMetrics(SM_CXSCREEN).max(200);
-        let screen_h = GetSystemMetrics(SM_CYSCREEN).max(200);
+        let (origin_x, origin_y, screen_w, screen_h) = get_virtual_screen_bounds();
 
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             class_name.as_ptr(),
             title.as_ptr(),
             WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-            0,
-            0,
+            origin_x,
+            origin_y,
             screen_w,
             screen_h,
             null_mut(),
@@ -1870,16 +1976,22 @@ fn main() {
             return;
         }
 
-        let wallpaper = load_wallpaper_surface(screen_w, screen_h);
+        let wallpaper = load_wallpaper_surface(origin_x, origin_y, screen_w, screen_h);
         let backbuf = DibSurface::new(screen_w, screen_h);
-        let d2d = gpu_d2d::D2dRenderer::new(hwnd, screen_w as u32, screen_h as u32);
-        let work = get_work_rect(screen_w, screen_h);
+        let d2d = if gpu_enabled() {
+            gpu_d2d::D2dRenderer::new(hwnd, screen_w as u32, screen_h as u32)
+        } else {
+            None
+        };
+        let work = get_work_rect(origin_x, origin_y);
         let items = load_desktop_items(&work);
         let font = create_ui_font();
 
         APP_STATE.with(|cell| {
             *cell.borrow_mut() = Some(AppState {
                 hwnd,
+                origin_x,
+                origin_y,
                 screen_w,
                 screen_h,
                 wallpaper,
@@ -2167,5 +2279,55 @@ mod tests {
             right: 13,
             bottom: 10,
         }));
+    }
+
+    #[test]
+    fn test_translate_and_monitor_client_rects() {
+        // Two 1920x1080 monitors side-by-side with secondary on the right
+        let raw = vec![
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            RECT {
+                left: 1920,
+                top: 0,
+                right: 3840,
+                bottom: 1080,
+            },
+        ];
+        assert_eq!(monitor_client_rects(0, 0, 3840, 1080, &raw), raw);
+
+        // Secondary on the left (negative virtual origin)
+        let raw_neg = vec![
+            RECT {
+                left: -1920,
+                top: 0,
+                right: 0,
+                bottom: 1080,
+            },
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+        ];
+        let mapped = monitor_client_rects(-1920, 0, 3840, 1080, &raw_neg);
+        assert_eq!(mapped, raw);
+
+        // Empty list falls back to full virtual screen rect
+        let fallback = monitor_client_rects(0, 0, 3840, 1080, &[]);
+        assert_eq!(
+            fallback,
+            vec![RECT {
+                left: 0,
+                top: 0,
+                right: 3840,
+                bottom: 1080,
+            }]
+        );
     }
 }

@@ -1,5 +1,6 @@
 #![allow(non_snake_case, non_camel_case_types, dead_code)]
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -463,6 +464,7 @@ type HBRUSH = usize;
 type HPEN = usize;
 type HGDIOBJ = usize;
 type HCURSOR = usize;
+type HICON = usize;
 type HINSTANCE = usize;
 type HMODULE = usize;
 type HANDLE = usize;
@@ -628,6 +630,23 @@ const SM_CYSCREEN: i32 = 1;
 
 const HTCLIENT: isize = 1;
 
+const DI_NORMAL: u32 = 0x0003;
+const SHGFI_ICON: u32 = 0x0000_0100;
+const SHGFI_SMALLICON: u32 = 0x0000_0001;
+const SHGFI_USEFILEATTRIBUTES: u32 = 0x0000_0010;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+const MAX_ICON_CACHE: usize = 192;
+
+#[repr(C)]
+struct SHFILEINFOW {
+    hIcon: HICON,
+    iIcon: i32,
+    dwAttributes: u32,
+    szDisplayName: [u16; 260],
+    szTypeName: [u16; 80],
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(lpModuleName: *const u16) -> HMODULE;
@@ -683,6 +702,29 @@ extern "system" {
     fn SetClipboardData(uFormat: u32, hMem: HANDLE) -> HANDLE;
     fn SetProcessDPIAware() -> i32;
     fn GetDpiForWindow(hwnd: HWND) -> u32;
+    fn DrawIconEx(
+        hdc: HDC,
+        xLeft: i32,
+        yTop: i32,
+        hIcon: HICON,
+        cxWidth: i32,
+        cyWidth: i32,
+        istepIfAniCur: u32,
+        hbrFlickerFreeDraw: HBRUSH,
+        diFlags: u32,
+    ) -> i32;
+    fn DestroyIcon(hIcon: HICON) -> i32;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn SHGetFileInfoW(
+        pszPath: *const u16,
+        dwFileAttributes: u32,
+        psfi: *mut SHFILEINFOW,
+        cbFileInfo: u32,
+        uFlags: u32,
+    ) -> usize;
 }
 
 #[link(name = "gdi32")]
@@ -1012,6 +1054,7 @@ struct App {
     font_small: HFONT,
     font_bold: HFONT,
     font_head: HFONT,
+    icon_cache: HashMap<String, Option<HICON>>,
     layout: Layout,
 }
 
@@ -1060,6 +1103,7 @@ impl App {
             font_small: 0,
             font_bold: 0,
             font_head: 0,
+            icon_cache: HashMap::new(),
             layout: Layout {
                 width: 960,
                 height: 600,
@@ -1124,6 +1168,16 @@ impl App {
             if *f != 0 {
                 unsafe { DeleteObject(*f) };
                 *f = 0;
+            }
+        }
+    }
+
+    fn destroy_icons(&mut self) {
+        for (_, hicon) in self.icon_cache.drain() {
+            if let Some(h) = hicon {
+                if h != 0 {
+                    unsafe { DestroyIcon(h) };
+                }
             }
         }
     }
@@ -1674,7 +1728,10 @@ impl App {
             }
             let icon_cx = r.left + self.s(15);
             let icon_cy = (r.top + r.bottom) / 2;
-            if place.is_drive {
+            let icon_sz = self.s(16);
+            if let Some(hicon) = icon_for_place(&mut self.icon_cache, &place.path) {
+                draw_shell_icon(hdc, icon_cx, icon_cy, icon_sz, hicon);
+            } else if place.is_drive {
                 draw_drive_icon(hdc, icon_cx, icon_cy, self.s(6), COL_ACCENT);
             } else {
                 draw_folder_icon(hdc, icon_cx, icon_cy, self.s(6), if active { COL_ACCENT } else { COL_ICON_FOLDER });
@@ -1754,10 +1811,14 @@ impl App {
                     let c2 = l.col_rects[2].0;
                     let c3 = l.col_rects[3].0;
 
-                    if ent.is_dir {
-                        draw_folder_icon(hdc, c0.left + self.s(18), cy, self.s(6), COL_ICON_FOLDER);
+                    let icon_cx = c0.left + self.s(18);
+                    let icon_sz = self.s(16);
+                    if let Some(hicon) = icon_for_entry(&mut self.icon_cache, &ent.path, ent.is_dir) {
+                        draw_shell_icon(hdc, icon_cx, cy, icon_sz, hicon);
+                    } else if ent.is_dir {
+                        draw_folder_icon(hdc, icon_cx, cy, self.s(6), COL_ICON_FOLDER);
                     } else {
-                        draw_file_icon(hdc, c0.left + self.s(18), cy, self.s(6), COL_ICON_FILE);
+                        draw_file_icon(hdc, icon_cx, cy, self.s(6), COL_ICON_FILE);
                     }
 
                     unsafe { SelectObject(hdc, self.font_ui) };
@@ -1973,6 +2034,105 @@ fn draw_nav_button(hdc: HDC, r: RECT, hovered: bool, enabled: bool, kind: u8, pe
         }
         SelectObject(hdc, old);
         DeleteObject(pen);
+    }
+}
+
+fn load_shell_icon(path: &str, attrs: u32, use_file_attrs: bool) -> Option<HICON> {
+    let wide = to_wide(path);
+    let mut sfi = unsafe { std::mem::zeroed::<SHFILEINFOW>() };
+    let mut flags = SHGFI_ICON | SHGFI_SMALLICON;
+    if use_file_attrs {
+        flags |= SHGFI_USEFILEATTRIBUTES;
+    }
+    let res = unsafe {
+        SHGetFileInfoW(
+            wide.as_ptr(),
+            attrs,
+            &mut sfi,
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            flags,
+        )
+    };
+    if res != 0 && sfi.hIcon != 0 {
+        Some(sfi.hIcon)
+    } else {
+        None
+    }
+}
+
+fn get_cached_icon(
+    cache: &mut HashMap<String, Option<HICON>>,
+    key: String,
+    path: &str,
+    attrs: u32,
+    use_file_attrs: bool,
+) -> Option<HICON> {
+    if let Some(&cached) = cache.get(&key) {
+        return cached;
+    }
+    let icon = load_shell_icon(path, attrs, use_file_attrs);
+    if cache.len() >= MAX_ICON_CACHE {
+        if let Some(evict_key) = cache.keys().find(|k| k.as_str() != "__dir__").cloned() {
+            if let Some(Some(old_h)) = cache.remove(&evict_key) {
+                if old_h != 0 {
+                    unsafe { DestroyIcon(old_h) };
+                }
+            }
+        }
+    }
+    cache.insert(key, icon);
+    icon
+}
+
+fn icon_for_entry(
+    cache: &mut HashMap<String, Option<HICON>>,
+    path: &Path,
+    is_dir: bool,
+) -> Option<HICON> {
+    if is_dir {
+        return get_cached_icon(
+            cache,
+            "__dir__".to_string(),
+            "folder",
+            FILE_ATTRIBUTE_DIRECTORY,
+            true,
+        );
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| format!(".{}", s.to_lowercase()));
+    match ext.as_deref() {
+        Some(".exe") | Some(".lnk") | Some(".ico") => {
+            let full = path.to_string_lossy().to_string();
+            let key = full.to_lowercase();
+            get_cached_icon(cache, key, &full, 0, false)
+        }
+        Some(e) => {
+            let dummy = format!("file{e}");
+            get_cached_icon(cache, e.to_string(), &dummy, FILE_ATTRIBUTE_NORMAL, true)
+        }
+        None => get_cached_icon(
+            cache,
+            "__file__".to_string(),
+            "file",
+            FILE_ATTRIBUTE_NORMAL,
+            true,
+        ),
+    }
+}
+
+fn icon_for_place(cache: &mut HashMap<String, Option<HICON>>, path: &Path) -> Option<HICON> {
+    let full = path.to_string_lossy().to_string();
+    let key = format!("__place__{}", full.to_lowercase());
+    get_cached_icon(cache, key, &full, 0, false)
+}
+
+fn draw_shell_icon(hdc: HDC, cx: i32, cy: i32, size: i32, hicon: HICON) {
+    let x = cx - size / 2;
+    let y = cy - size / 2;
+    unsafe {
+        DrawIconEx(hdc, x, y, hicon, size, size, 0, 0, DI_NORMAL);
     }
 }
 
@@ -2472,6 +2632,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: 
             0
         }
         WM_DESTROY => {
+            app.destroy_icons();
             PostQuitMessage(0);
             0
         }
@@ -2545,6 +2706,7 @@ fn run_gui(cfg: Config) -> Option<PathBuf> {
         }
 
         let mut finished = Box::from_raw(raw_ptr);
+        finished.destroy_icons();
         finished.destroy_fonts();
         finished.result.take()
     }
