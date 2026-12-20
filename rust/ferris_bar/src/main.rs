@@ -117,6 +117,7 @@ const WM_APPBAR_CB: UINT = WM_APP + 101;
 const WM_APP_LAUNCHER: UINT = WM_APP + 102;
 const WM_APP_ALTTAB: UINT = WM_APP + 103;
 const WM_APP_MENU_CMD: UINT = WM_APP + 104;
+const WM_APP_TASKMGR: UINT = WM_APP + 105;
 
 const WA_INACTIVE: usize = 0;
 
@@ -134,6 +135,7 @@ const MOD_NOREPEAT: UINT = 0x4000;
 const VK_TAB: DWORD = 0x09;
 const VK_ESCAPE: DWORD = 0x1B;
 const VK_CONTROL: i32 = 0x11;
+const VK_SHIFT: i32 = 0x10;
 const VK_SNAPSHOT: UINT = 0x2C;
 const VK_R: UINT = 0x52;
 const VK_V: UINT = 0x56;
@@ -2994,6 +2996,20 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) ->
             let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
 
+            // Ctrl+Shift+Esc -> ferris-taskmgr.exe (swallow so Windows doesn't open taskmgr.exe)
+            if is_down && vk == VK_ESCAPE {
+                let ctrl = (GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
+                let shift = (GetAsyncKeyState(VK_SHIFT) as u16 & 0x8000) != 0;
+                let alt = (kb.flags & LLKHF_ALTDOWN) != 0;
+                if ctrl && shift && !alt && !LWIN_DOWN.load(Ordering::Relaxed) && !RWIN_DOWN.load(Ordering::Relaxed) {
+                    let target = HOOK_TARGET_HWND.load(Ordering::Relaxed);
+                    if target != 0 {
+                        PostMessageW(target, WM_APP_TASKMGR, 0, 0);
+                        return 1;
+                    }
+                }
+            }
+
             // Alt+Tab -> ferris-alttab.exe
             if is_down && vk == VK_TAB && (kb.flags & LLKHF_ALTDOWN) != 0 {
                 let ctrl = (GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
@@ -3127,6 +3143,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM
         }
         WM_APP_ALTTAB => {
             launch_tool(&state.base_dir, "ferris-alttab.exe", None);
+            0
+        }
+        WM_APP_TASKMGR => {
+            launch_tool(&state.base_dir, "ferris-taskmgr.exe", None);
             0
         }
         WM_APP_MENU_CMD => {
