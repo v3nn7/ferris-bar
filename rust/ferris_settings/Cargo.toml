@@ -1,0 +1,18 @@
+[package]
+name = "ferris-settings"
+version = "0.1.0"
+edition = "2021"
+description = "Native dark Win32 Windows 11 Settings Clone for FerrisShell (zero dependencies)"
+
+[[bin]]
+name = "ferris-settings"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"

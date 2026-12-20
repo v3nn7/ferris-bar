@@ -1,0 +1,18 @@
+[package]
+name = "ferris-taskmgr"
+version = "0.1.0"
+edition = "2021"
+description = "Native dark Win32 Windows 11 Task Manager for FerrisShell (zero dependencies)"
+
+[[bin]]
+name = "ferris-taskmgr"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"

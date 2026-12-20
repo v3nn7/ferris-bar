@@ -1,0 +1,18 @@
+[package]
+name = "ferris-launcher"
+version = "0.1.0"
+edition = "2021"
+description = "Native dark Win32 Fluent 2 Start Menu launcher for FerrisShell (zero dependencies)"
+
+[[bin]]
+name = "ferris-launcher"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -1,0 +1,36 @@
+# Build artifacts
+rust/**/target/
+target/
+*.pdb
+*.obj
+
+# Logs & runtime state
+.first_run_sent
+install_id.txt
+files-pins.txt
+openwith.ini
+*.log
+*.log.old
+*.tmp
+*.bak
+shell-backup.json
+notifications.tsv
+launcher-history.txt
+launcher-pins.txt
+weather_cache.json
+
+# Local secrets & config overrides
+.env
+*.env
+telemetry.env
+
+# Compiled binaries, installer & backup archives
+*.exe
+*.dll
+installer/*.exe
+*.zip
+
+# OS junk
+Thumbs.db
+desktop.ini
+.DS_Store

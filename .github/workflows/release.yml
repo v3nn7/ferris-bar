@@ -1,0 +1,72 @@
+name: Build & Release FerrisShell
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Generate telemetry.env from GitHub Secrets (not committed)
+        shell: pwsh
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+        run: |
+          if ($env:SUPABASE_URL -and $env:SUPABASE_PUBLISHABLE_KEY) {
+            @"
+          SUPABASE_URL=$($env:SUPABASE_URL)
+          SUPABASE_PUBLISHABLE_KEY=$($env:SUPABASE_PUBLISHABLE_KEY)
+          TELEMETRY_ENABLED=true
+          "@ | Set-Content -Path ".\telemetry.env" -Encoding UTF8
+            Write-Host "telemetry.env generated for release build."
+          } else {
+            Write-Host "Secrets missing — building without telemetry.env override."
+          }
+
+      - name: Build ferris_core.dll & core Rust apps (release, fat LTO)
+        shell: pwsh
+        run: |
+          $crates = @(
+            'ferris_core', 'ferris_bar', 'ferris_desktop', 'ferris_secbar',
+            'ferris_watchdog', 'ferris_files', 'ferris_settings', 'ferris_taskmgr',
+            'ferris_launcher', 'ferris_quicksettings', 'ferris_alttab',
+            'ferris_clip_ui', 'ferris_audio', 'ferris_network', 'ferris_weather',
+            'ferris_calendar', 'ferris_notifs', 'ferris_shot', 'ferris_power',
+            'ferris_run', 'ferris_calc', 'ferris_note', 'ferris_view',
+            'ferris_openwith', 'ferris_sh'
+          )
+          foreach ($c in $crates) {
+            $path = "rust\$c\Cargo.toml"
+            if (Test-Path $path) {
+              Write-Host "Building $c..."
+              cargo build --release --manifest-path $path
+            }
+          }
+
+      - name: Install NSIS
+        shell: pwsh
+        run: choco install nsis -y --no-progress
+
+      - name: Build NSIS installer
+        shell: pwsh
+        run: |
+          & "C:\Program Files (x86)\NSIS\makensis.exe" .\installer\ferris-shell.nsi
+
+      - name: Upload Release Asset
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: installer\FerrisShell-Setup-*.exe

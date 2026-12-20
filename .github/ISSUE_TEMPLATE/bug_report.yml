@@ -1,0 +1,46 @@
+name: Bug Report
+description: Report a bug, crash, or visual issue in FerrisShell
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue in **FerrisShell**! Please fill in the details below.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component / App
+      options:
+        - ferris-bar.exe (primary taskbar)
+        - ferris-desktop.exe (desktop)
+        - ferris-secbar.exe (secondary taskbar)
+        - ferris-watchdog.exe
+        - ferris-files.exe (file explorer)
+        - ferris-settings.exe (settings)
+        - ferris-taskmgr.exe (task manager)
+        - ferris-launcher.exe (Start menu)
+        - ferris-sh.exe (shell)
+        - Other utility (calc / note / view / shot / openwith / popups)
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What happened, and what did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. Observe ...
+  - type: input
+    id: os
+    attributes:
+      label: Windows Version / Build
+      placeholder: "e.g. Windows 11 Pro 26H2 (build 26300)"

@@ -1,0 +1,18 @@
+[package]
+name = "ferris-picker-hook"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-DLL-injection Win32 UI-automation bridge replacing Common Item Dialogs with ferris-picker"
+
+[[bin]]
+name = "ferris-picker-hook"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"

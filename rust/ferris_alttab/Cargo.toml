@@ -1,0 +1,18 @@
+[package]
+name = "ferris-alttab"
+version = "0.1.0"
+edition = "2021"
+description = "Native dark Win32 DWM thumbnail Alt+Tab window switcher for FerrisShell (zero dependencies)"
+
+[[bin]]
+name = "ferris-alttab"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"

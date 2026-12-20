@@ -1,0 +1,29 @@
+name: Feature Request
+description: Suggest a new feature, app, or UX improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Briefly describe your idea and what problem it solves.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Taskbar / Desktop
+        - Ferris Files
+        - Ferris Settings
+        - Ferris Task Manager
+        - New Rust app
+        - Performance / RAM
+        - Localization (i18n)
+  - type: textarea
+    id: details
+    attributes:
+      label: Additional Context or Screenshots
+      description: Links, references, or constraints (e.g. zero external crates).

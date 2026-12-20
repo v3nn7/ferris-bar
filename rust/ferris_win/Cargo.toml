@@ -1,0 +1,18 @@
+[package]
+name = "ferris_win"
+version = "0.1.0"
+edition = "2021"
+description = "Fast native Win32 window control CLI for ferris-bar (zero external crates)"
+
+[[bin]]
+name = "ferris-win"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

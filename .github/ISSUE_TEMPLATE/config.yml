@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Mozilla Public License 2.0
+    url: https://mozilla.org/MPL/2.0/
+    about: FerrisShell project license (MPL-2.0)

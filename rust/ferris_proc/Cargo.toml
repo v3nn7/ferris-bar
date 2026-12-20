@@ -1,0 +1,15 @@
+[package]
+name = "ferris-proc"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "ferris-proc"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"

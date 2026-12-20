@@ -1,0 +1,18 @@
+[package]
+name = "ferris-picker"
+version = "0.1.0"
+edition = "2021"
+description = "Native dark Win32 File & Folder Picker Dialog in FerrisShell style (zero dependencies)"
+
+[[bin]]
+name = "ferris-picker"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "unwind"

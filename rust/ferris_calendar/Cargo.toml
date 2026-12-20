@@ -1,0 +1,18 @@
+[package]
+name = "ferris-calendar"
+version = "0.1.0"
+edition = "2021"
+description = "Ultra-light native Win32 dark Fluent 2 calendar popup for FerrisShell (zero dependencies)"
+
+[[bin]]
+name = "ferris-calendar"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
