@@ -13,10 +13,10 @@
 
 ## ⚡ Real Benchmarks (measured live)
 
-| Component | FerrisShell (Rust) | Windows / C# Original | Gain |
+| Component | FerrisShell (Rust) | Windows | Gain |
 |---|---|---|---|
-| **Primary taskbar** | **`4.30 MB` Private** (`ferris-bar.exe`, `272 KB`) | `268.0 MB` Private *(C#/WPF)* | **`62×` less RAM** |
-| **Secondary bar (`DISPLAY4`)** | **`1.67 MB` Private** (`ferris-secbar.exe`, `165 KB`) | *(separate WPF window)* | — |
+| **Primary taskbar** | **`4.30 MB` Private** (`ferris-bar.exe`, `272 KB`) | ~`92 MB` Private *(explorer.exe)* | **`21×` less RAM** |
+| **Secondary bar (`DISPLAY4`)** | **`1.67 MB` Private** (`ferris-secbar.exe`, `165 KB`) | — | — |
 | **Watchdog + 24/7 clipboard** | **`0.85 MB` Private** (`ferris-watchdog.exe`, `248 KB`) | — | **`0` CPU, no console** |
 | **File Explorer (`Downloads`)** | **`119 ms`**, **`5.8 MB` Private** (`28.6 MB` WS) | `242–281 ms` *(stub)*, **`85–100 MB` Private** (`161–173 MB` WS) | **`~15×` less RAM, `~2×` faster** |
 | **`C:\Windows\System32` listing** *(4,758 entries)* | **`8.90 ms`** (`FindFirstFileExW` + `LARGE_FETCH`) | — | **instant** |

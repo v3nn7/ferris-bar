@@ -15,8 +15,8 @@
 
 | Składnik | FerrisShell (Rust) | Oryginał Windows / C# | Zysk |
 |---|---|---|---|
-| **Główny pasek zadań** | **`4,30 MB` Private** (`ferris-bar.exe`, `272 KB`) | `268,0 MB` Private *(C#/WPF)* | **`62×` mniej RAM** |
-| **Drugi pasek (`DISPLAY4`)** | **`1,67 MB` Private** (`ferris-secbar.exe`, `165 KB`) | *(osobne okno WPF)* | — |
+| **Główny pasek zadań** | **`4,30 MB` Private** (`ferris-bar.exe`, `272 KB`) | ~`92 MB` Private *(explorer.exe)* | **`21×` mniej RAM** |
+| **Drugi pasek (`DISPLAY4`)** | **`1,67 MB` Private** (`ferris-secbar.exe`, `165 KB`) | — | — |
 | **Watchdog + schowek 24/7** | **`0,85 MB` Private** (`ferris-watchdog.exe`, `248 KB`) | — | **`0` CPU, bez konsoli** |
 | **Eksplorator plików (`Downloads`)** | **`119 ms`**, **`5,8 MB` Private** (`28,6 MB` WS) | `242–281 ms` *(stub)*, **`85–100 MB` Private** (`161–173 MB` WS) | **`~15×` mniej RAM, `~2×` szybciej** |
 | **Listing `C:\Windows\System32`** *(4 758 plików)* | **`8,90 ms`** (`FindFirstFileExW` + `LARGE_FETCH`) | — | **błyskawicznie** |
