@@ -1,8 +1,50 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-const MAX_ENTRIES: usize = 2000;
-const HISTORY_PATH: &str = r"C:\Users\v3nn7\.config\ferris-bar\ferris-sh-history.txt";
+pub const MAX_ENTRIES: usize = 500;
+const HISTORY_REL_PATH: &str = r".config\ferris-bar\sh-history.txt";
+
+/// Resolves the persistent history file path:
+/// `%USERPROFILE%\.config\ferris-bar\sh-history.txt`.
+pub fn default_history_path() -> PathBuf {
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        if !profile.is_empty() {
+            return PathBuf::from(profile).join(HISTORY_REL_PATH);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home).join(HISTORY_REL_PATH);
+        }
+    }
+    PathBuf::from(r"C:\Users\v3nn7").join(HISTORY_REL_PATH)
+}
+
+/// Appends `line` (trimmed) to `entries` if non-empty and not equal to the last entry.
+/// Returns `true` if the entry was appended.
+pub fn push_history_dedup(entries: &mut Vec<String>, line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if entries.last().map(|s| s.as_str()) == Some(trimmed) {
+        return false;
+    }
+    entries.push(trimmed.to_string());
+    true
+}
+
+/// Enforces `max_entries` by draining the oldest entries from the front.
+/// Returns `true` if any entries were dropped.
+pub fn history_cap(entries: &mut Vec<String>, max_entries: usize) -> bool {
+    if entries.len() > max_entries {
+        let excess = entries.len() - max_entries;
+        entries.drain(0..excess);
+        return true;
+    }
+    false
+}
 
 #[derive(Debug, Clone)]
 pub struct History {
@@ -14,7 +56,7 @@ impl Default for History {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
-            path: PathBuf::from(HISTORY_PATH),
+            path: default_history_path(),
         }
     }
 }
@@ -22,7 +64,7 @@ impl Default for History {
 impl History {
     /// Loads shell history from the default history file.
     pub fn load() -> Self {
-        Self::load_from(Path::new(HISTORY_PATH))
+        Self::load_from(&default_history_path())
     }
 
     fn load_from(path: &Path) -> Self {
@@ -58,17 +100,34 @@ impl History {
     /// Appends a command line, ignoring empty lines and consecutive duplicates,
     /// and enforcing the maximum entry bound.
     pub fn push(&mut self, line: &str) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if push_history_dedup(&mut self.entries, line) {
+            history_cap(&mut self.entries, MAX_ENTRIES);
+        }
+    }
+
+    /// Pushes a command line and immediately persists it to disk.
+    /// Appends a single line when within `MAX_ENTRIES`, or rewrites the file if capped.
+    pub fn push_and_append(&mut self, line: &str) {
+        if !push_history_dedup(&mut self.entries, line) {
             return;
         }
-        if self.entries.last().map(|s| s.as_str()) == Some(trimmed) {
+        let dropped = history_cap(&mut self.entries, MAX_ENTRIES);
+        if self.path.as_os_str().is_empty() {
             return;
         }
-        self.entries.push(trimmed.to_string());
-        if self.entries.len() > MAX_ENTRIES {
-            let excess = self.entries.len() - MAX_ENTRIES;
-            self.entries.drain(0..excess);
+        if dropped {
+            self.save();
+        } else if let Some(last) = self.entries.last() {
+            if let Some(parent) = self.path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Ok(mut file) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+            {
+                let _ = writeln!(file, "{}", last);
+            }
         }
     }
 
@@ -174,7 +233,8 @@ mod tests {
         for i in 0..(MAX_ENTRIES + 10) {
             content.push_str(&format!("line {}\r\n", i));
         }
-        content.push_str("line 2009\r\n");
+        let last_expected = format!("line {}", MAX_ENTRIES + 9);
+        content.push_str(&format!("{}\r\n", last_expected));
         content.push_str("\r\n");
         fs::write(&path, content).unwrap();
 
@@ -183,9 +243,58 @@ mod tests {
         assert_eq!(loaded.entries().first().map(|s| s.as_str()), Some("line 10"));
         assert_eq!(
             loaded.entries().last().map(|s| s.as_str()),
-            Some("line 2009")
+            Some(last_expected.as_str())
         );
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn pure_helpers_push_dedup_and_cap() {
+        let mut entries = Vec::new();
+        assert!(!push_history_dedup(&mut entries, "   "));
+        assert!(push_history_dedup(&mut entries, "echo a"));
+        assert!(!push_history_dedup(&mut entries, "  echo a "));
+        assert!(push_history_dedup(&mut entries, "echo b"));
+        assert!(push_history_dedup(&mut entries, "echo c"));
+        assert_eq!(entries, vec!["echo a", "echo b", "echo c"]);
+
+        assert!(!history_cap(&mut entries, 5));
+        assert!(history_cap(&mut entries, 2));
+        assert_eq!(entries, vec!["echo b", "echo c"]);
+    }
+
+    #[test]
+    fn push_and_append_persists_immediately_and_caps() {
+        let path = temp_history_path("append");
+        let mut h = History::load_from(&path);
+
+        h.push_and_append("first");
+        h.push_and_append("first");
+        h.push_and_append("second");
+        let reloaded = History::load_from(&path);
+        assert_eq!(reloaded.entries(), &["first", "second"]);
+
+        for i in 0..MAX_ENTRIES {
+            h.push_and_append(&format!("c{}", i));
+        }
+        let reloaded = History::load_from(&path);
+        assert_eq!(reloaded.entries().len(), MAX_ENTRIES);
+        assert_eq!(
+            reloaded.entries().last().map(|s| s.as_str()),
+            Some(&format!("c{}", MAX_ENTRIES - 1)[..])
+        );
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn default_history_path_ends_with_sh_history() {
+        let path = default_history_path();
+        assert!(
+            path.ends_with(Path::new(".config").join("ferris-bar").join("sh-history.txt")),
+            "unexpected path: {:?}",
+            path
+        );
     }
 }

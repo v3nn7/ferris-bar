@@ -136,7 +136,7 @@ fn run_repl(state: &mut exec::ShellState, startup_cmds: &[String]) -> i32 {
             last_elapsed_ms = 0;
             continue;
         }
-        state.history.push(trimmed);
+        state.history.push_and_append(trimmed);
         let start = Instant::now();
         let code = exec::run_line(state, trimmed);
         last_elapsed_ms = start.elapsed().as_millis();

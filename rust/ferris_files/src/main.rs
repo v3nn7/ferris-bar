@@ -118,6 +118,9 @@ const WM_LBUTTONUP: UINT = 0x0202;
 const WM_LBUTTONDBLCLK: UINT = 0x0203;
 const WM_RBUTTONDOWN: UINT = 0x0204;
 const WM_MOUSEWHEEL: UINT = 0x020A;
+const WM_XBUTTONDOWN: UINT = 0x020B;
+const XBUTTON1: usize = 0x0001;
+const XBUTTON2: usize = 0x0002;
 const WM_DROPFILES: UINT = 0x0233;
 const WM_MOUSELEAVE: UINT = 0x02A3;
 const WM_DPICHANGED: UINT = 0x02E0;
@@ -6164,6 +6167,23 @@ unsafe extern "system" fn wnd_proc(
                 }
             }
             0
+        }
+        WM_XBUTTONDOWN => {
+            if !ptr.is_null() {
+                let app = &mut *ptr;
+                app.context_menu = None;
+                let btn = (wparam >> 16) & 0xFFFF;
+                if btn == XBUTTON1 {
+                    app.tab_mut().go_back();
+                    app.queue_real_icons_for_active_tab();
+                    app.repaint();
+                } else if btn == XBUTTON2 {
+                    app.tab_mut().go_forward();
+                    app.queue_real_icons_for_active_tab();
+                    app.repaint();
+                }
+            }
+            1
         }
         WM_MOUSEWHEEL => {
             if !ptr.is_null() {
