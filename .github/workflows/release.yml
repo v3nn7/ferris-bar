@@ -55,15 +55,22 @@ jobs:
               cargo build --release --manifest-path $path
             }
           }
+          # Stage freshly compiled release binaries next to ferris-shell.nsi inputs
+          Get-ChildItem -Path "rust" -Recurse -Include "*.exe","ferris_core.dll" |
+            Where-Object { $_.FullName -like "*\target\release\*" -and $_.DirectoryName -notlike "*\deps" -and $_.DirectoryName -notlike "*\build\*" } |
+            ForEach-Object { Copy-Item $_.FullName -Destination ".\" -Force }
 
       - name: Install NSIS
         shell: pwsh
         run: choco install nsis -y --no-progress
 
-      - name: Build NSIS installer
+      - name: Build NSIS installer (solid LZMA, 64MB dict)
         shell: pwsh
         run: |
-          & "C:\Program Files (x86)\NSIS\makensis.exe" .\installer\ferris-shell.nsi
+          & "C:\Program Files (x86)\NSIS\makensis.exe" /V3 .\installer\ferris-shell.nsi
+          Get-Item .\installer\FerrisShell-Setup-*.exe | ForEach-Object {
+            Write-Host ("Installer: {0} ({1:N2} MB)" -f $_.Name, ($_.Length / 1MB))
+          }
 
       - name: Upload Release Asset
         if: startsWith(github.ref, 'refs/tags/')

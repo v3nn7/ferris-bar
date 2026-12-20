@@ -8,7 +8,7 @@ Unicode true
 !define APP_NAME        "FerrisShell"
 !define APP_VERSION     "3.0.0"
 !define APP_PUBLISHER   "FerrisShell"
-!define SRC_DIR         "C:\Users\v3nn7\.config\ferris-bar"
+!define SRC_DIR         ".."
 !define INSTALL_SUBDIR  ".config\ferris-bar"
 !define UNINST_REG_KEY  "Software\Microsoft\Windows\CurrentVersion\Uninstall\FerrisShell"
 
@@ -17,6 +17,8 @@ OutFile "${SRC_DIR}\installer\FerrisShell-Setup-${APP_VERSION}.exe"
 InstallDir "$PROFILE\${INSTALL_SUBDIR}"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
+SetCompressorDictSize 64
+SetDatablockOptimize on
 ShowInstDetails show
 ShowUninstDetails show
 
