@@ -262,6 +262,7 @@ const VK_HOME: usize = 0x24;
 const VK_UP: usize = 0x26;
 const VK_DOWN: usize = 0x28;
 const VK_DELETE: usize = 0x2E;
+const VK_SHIFT: i32 = 0x10;
 const VK_CONTROL: i32 = 0x11;
 const VK_F2: usize = 0x71;
 const VK_F5: usize = 0x74;
@@ -2056,6 +2057,13 @@ struct FileClipboard {
     path: PathBuf,
     name: String,
     is_dir: bool,
+    items: Vec<(PathBuf, String, bool)>,
+}
+
+impl FileClipboard {
+    fn contains_path(&self, path: &Path) -> bool {
+        self.path == path || self.items.iter().any(|(p, _, _)| p == path)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2142,6 +2150,8 @@ struct TabState {
     filtered_entries: Vec<FileEntry>,
     rows: Vec<ListRow>,
     selected_idx: Option<usize>, // index into filtered_entries
+    selected_indices: std::collections::BTreeSet<usize>,
+    selection_anchor: Option<usize>,
     scroll_y: i32,
     search: String,
     sort_col: SortCol,
@@ -2260,6 +2270,8 @@ impl TabState {
             filtered_entries: Vec::new(),
             rows: Vec::new(),
             selected_idx: None,
+            selected_indices: std::collections::BTreeSet::new(),
+            selection_anchor: None,
             scroll_y: 0,
             search: String::new(),
             sort_col: SortCol::Name,
@@ -2278,7 +2290,7 @@ impl TabState {
         self.path = new_path.clone();
         self.search.clear();
         self.scroll_y = 0;
-        self.selected_idx = None;
+        self.clear_selection();
         if push_history {
             self.history.truncate(self.history_pos + 1);
             self.history.push(new_path);
@@ -2321,10 +2333,111 @@ impl TabState {
         };
         sort_entries(&mut list, self.sort_col, self.sort_asc);
         self.rows = build_display_rows(&list, local_today());
+        self.selected_indices.clear();
+        self.selection_anchor = None;
         self.selected_idx = keep_name
             .and_then(|n| list.iter().position(|e| e.name == n))
             .or_else(|| if list.is_empty() { None } else { Some(0) });
         self.filtered_entries = list;
+    }
+
+    fn is_selected(&self, idx: usize) -> bool {
+        if self.selected_indices.is_empty() {
+            self.selected_idx == Some(idx)
+        } else {
+            self.selected_indices.contains(&idx)
+        }
+    }
+
+    fn select_only(&mut self, idx: usize) {
+        self.selected_indices.clear();
+        if idx < self.filtered_entries.len() {
+            self.selected_indices.insert(idx);
+            self.selected_idx = Some(idx);
+            self.selection_anchor = Some(idx);
+        } else {
+            self.selected_idx = None;
+            self.selection_anchor = None;
+        }
+    }
+
+    fn toggle_select(&mut self, idx: usize) {
+        if idx >= self.filtered_entries.len() {
+            return;
+        }
+        if self.selected_indices.is_empty() {
+            if let Some(prev) = self.selected_idx {
+                if prev < self.filtered_entries.len() {
+                    self.selected_indices.insert(prev);
+                }
+            }
+        }
+        if self.selected_indices.contains(&idx) {
+            self.selected_indices.remove(&idx);
+            if self.selected_idx == Some(idx) {
+                self.selected_idx = self.selected_indices.iter().next_back().copied();
+            }
+        } else {
+            self.selected_indices.insert(idx);
+            self.selected_idx = Some(idx);
+        }
+        self.selection_anchor = Some(idx);
+    }
+
+    fn select_range(&mut self, idx: usize) {
+        let len = self.filtered_entries.len();
+        if len == 0 || idx >= len {
+            return;
+        }
+        let anchor = self
+            .selection_anchor
+            .unwrap_or_else(|| self.selected_idx.unwrap_or(idx))
+            .min(len - 1);
+        let (lo, hi) = if anchor <= idx {
+            (anchor, idx)
+        } else {
+            (idx, anchor)
+        };
+        self.selected_indices.clear();
+        for i in lo..=hi {
+            self.selected_indices.insert(i);
+        }
+        self.selected_idx = Some(idx);
+        self.selection_anchor = Some(anchor);
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected_indices.clear();
+        self.selected_idx = None;
+        self.selection_anchor = None;
+    }
+
+    fn select_all(&mut self) {
+        self.selected_indices.clear();
+        let len = self.filtered_entries.len();
+        if len == 0 {
+            self.selected_idx = None;
+            self.selection_anchor = None;
+            return;
+        }
+        for i in 0..len {
+            self.selected_indices.insert(i);
+        }
+        self.selected_idx = Some(self.selected_idx.unwrap_or(0).min(len - 1));
+        self.selection_anchor = Some(0);
+    }
+
+    fn selected_entries(&self) -> Vec<&FileEntry> {
+        if !self.selected_indices.is_empty() {
+            self.selected_indices
+                .iter()
+                .filter_map(|&i| self.filtered_entries.get(i))
+                .collect()
+        } else if let Some(i) = self.selected_idx {
+            self.filtered_entries.get(i).into_iter().collect()
+        } else {
+            Vec::new()
+        }
     }
 
     fn selected_entry(&self) -> Option<&FileEntry> {
@@ -2385,6 +2498,7 @@ struct AppState {
     focus: FocusTarget,
     last_row_click: Option<(usize, std::time::Instant)>,
     drag_pending: Option<(usize, i32, i32)>,
+    collapse_selection_on_up: Option<usize>,
     ole_initialized: bool,
     text_sel_all: bool,
     address_input: String,
@@ -2548,6 +2662,7 @@ impl AppState {
             focus: FocusTarget::FileList,
             last_row_click: None,
             drag_pending: None,
+            collapse_selection_on_up: None,
             ole_initialized: false,
             text_sel_all: false,
             address_input: String::new(),
@@ -3037,39 +3152,73 @@ impl AppState {
     }
 
     fn cmd_copy(&mut self) {
-        let entry = match self.tab().selected_entry() {
-            Some(e) => e.clone(),
-            None => {
-                self.set_status("Najpierw wybierz element");
-                return;
-            }
+        let entries: Vec<FileEntry> = self
+            .tab()
+            .selected_entries()
+            .into_iter()
+            .cloned()
+            .collect();
+        if entries.is_empty() {
+            self.set_status("Najpierw wybierz element");
+            return;
+        }
+        let path_str = if entries.len() == 1 {
+            entries[0].path.to_string_lossy().to_string()
+        } else {
+            entries
+                .iter()
+                .map(|e| e.path.to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+                .join("\r\n")
         };
-        let path_str = entry.path.to_string_lossy().to_string();
         let _ = copy_text_to_clipboard(self.hwnd, &path_str);
+        let first = entries[0].clone();
+        let items: Vec<(PathBuf, String, bool)> = entries
+            .iter()
+            .map(|e| (e.path.clone(), e.name.clone(), e.is_dir))
+            .collect();
         self.clipboard = Some(FileClipboard {
             op: ClipboardOp::Copy,
-            path: entry.path,
-            name: entry.name.clone(),
-            is_dir: entry.is_dir,
+            path: first.path,
+            name: first.name.clone(),
+            is_dir: first.is_dir,
+            items,
         });
-        self.set_status(format!("Skopiowano: {}", entry.name));
+        if entries.len() == 1 {
+            self.set_status(format!("Skopiowano: {}", first.name));
+        } else {
+            self.set_status(format!("Skopiowano elementów: {}", entries.len()));
+        }
     }
 
     fn cmd_cut(&mut self) {
-        let entry = match self.tab().selected_entry() {
-            Some(e) => e.clone(),
-            None => {
-                self.set_status("Najpierw wybierz element");
-                return;
-            }
-        };
+        let entries: Vec<FileEntry> = self
+            .tab()
+            .selected_entries()
+            .into_iter()
+            .cloned()
+            .collect();
+        if entries.is_empty() {
+            self.set_status("Najpierw wybierz element");
+            return;
+        }
+        let first = entries[0].clone();
+        let items: Vec<(PathBuf, String, bool)> = entries
+            .iter()
+            .map(|e| (e.path.clone(), e.name.clone(), e.is_dir))
+            .collect();
         self.clipboard = Some(FileClipboard {
             op: ClipboardOp::Cut,
-            path: entry.path,
-            name: entry.name.clone(),
-            is_dir: entry.is_dir,
+            path: first.path,
+            name: first.name.clone(),
+            is_dir: first.is_dir,
+            items,
         });
-        self.set_status(format!("Wycięto: {}", entry.name));
+        if entries.len() == 1 {
+            self.set_status(format!("Wycięto: {}", first.name));
+        } else {
+            self.set_status(format!("Wycięto elementów: {}", entries.len()));
+        }
     }
 
     fn cmd_paste(&mut self) {
@@ -3080,6 +3229,91 @@ impl AppState {
                 return;
             }
         };
+        let items: Vec<(PathBuf, String, bool)> = if !clip.items.is_empty() {
+            clip.items.clone()
+        } else {
+            vec![(clip.path.clone(), clip.name.clone(), clip.is_dir)]
+        };
+        let dest_dir = self.tab().path.clone();
+
+        if items.len() > 1 {
+            let mut ok_count = 0usize;
+            let mut err_count = 0usize;
+            let mut last_name = String::new();
+            for (src_path, src_name, is_dir) in &items {
+                if !src_path.exists() {
+                    err_count += 1;
+                    continue;
+                }
+                let src_parent = src_path.parent().map(|p| p.to_path_buf());
+                let same_dir = src_parent
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().eq_ignore_ascii_case(&dest_dir.to_string_lossy()))
+                    .unwrap_or(false);
+                match clip.op {
+                    ClipboardOp::Copy => {
+                        let dest_name =
+                            generate_copy_name(src_name, *is_dir, same_dir, |cand| {
+                                dest_dir.join(cand).exists()
+                            });
+                        let dst = dest_dir.join(&dest_name);
+                        match copy_recursive(src_path, &dst, *is_dir) {
+                            Ok(_) => {
+                                ok_count += 1;
+                                last_name = dest_name;
+                            }
+                            Err(_) => err_count += 1,
+                        }
+                    }
+                    ClipboardOp::Cut => {
+                        if same_dir {
+                            continue;
+                        }
+                        let dest_name = generate_copy_name(src_name, *is_dir, false, |cand| {
+                            dest_dir.join(cand).exists()
+                        });
+                        let dst = dest_dir.join(&dest_name);
+                        match move_path_with_fallback(src_path, &dst, *is_dir) {
+                            Ok(_) => {
+                                ok_count += 1;
+                                last_name = dest_name;
+                            }
+                            Err(_) => err_count += 1,
+                        }
+                    }
+                }
+            }
+            if clip.op == ClipboardOp::Cut {
+                self.clipboard = None;
+            }
+            self.tab_mut().reload();
+            if !last_name.is_empty() {
+                if let Some(pos) = self
+                    .tab()
+                    .filtered_entries
+                    .iter()
+                    .position(|e| e.name == last_name)
+                {
+                    self.tab_mut().select_only(pos);
+                    self.ensure_selected_visible();
+                }
+            }
+            let verb = if clip.op == ClipboardOp::Cut {
+                "Przeniesiono"
+            } else {
+                "Wklejono"
+            };
+            if err_count == 0 {
+                self.set_status(format!("{}: {} elementów", verb, ok_count));
+            } else {
+                self.set_status(format!(
+                    "{}: {} elementów (błędy: {})",
+                    verb, ok_count, err_count
+                ));
+            }
+            return;
+        }
+
         if !clip.path.exists() {
             self.clipboard = None;
             self.set_status("Plik źródłowy już nie istnieje");
@@ -3522,18 +3756,29 @@ impl AppState {
     }
 
     fn cmd_delete(&mut self) {
-        let entry = match self.tab().selected_entry() {
-            Some(e) => e.clone(),
-            None => {
-                self.set_status("Najpierw wybierz element do usunięcia");
-                return;
-            }
+        let entries: Vec<FileEntry> = self
+            .tab()
+            .selected_entries()
+            .into_iter()
+            .cloned()
+            .collect();
+        if entries.is_empty() {
+            self.set_status("Najpierw wybierz element do usunięcia");
+            return;
+        }
+        let msg = if entries.len() == 1 {
+            let entry = &entries[0];
+            let kind = if entry.is_dir { "folder" } else { "plik" };
+            format!(
+                "Czy na pewno chcesz trwale usunąć {}:\n\n{}?",
+                kind, entry.name
+            )
+        } else {
+            format!(
+                "Czy na pewno chcesz trwale usunąć {} wybranych elementów?",
+                entries.len()
+            )
         };
-        let kind = if entry.is_dir { "folder" } else { "plik" };
-        let msg = format!(
-            "Czy na pewno chcesz trwale usunąć {}:\n\n{}?",
-            kind, entry.name
-        );
         let msg_w = to_wide(&msg);
         let cap_w = to_wide("Potwierdzenie usunięcia — Ferris Files");
         let res = unsafe {
@@ -3547,18 +3792,45 @@ impl AppState {
         if res != IDYES {
             return;
         }
-        let outcome = if entry.is_dir {
-            fs::remove_dir_all(&entry.path)
-        } else {
-            fs::remove_file(&entry.path)
-        };
-        match outcome {
-            Ok(_) => {
-                self.tab_mut().reload();
-                self.set_status(format!("Usunięto: {}", entry.name));
+        if entries.len() == 1 {
+            let entry = &entries[0];
+            let outcome = if entry.is_dir {
+                fs::remove_dir_all(&entry.path)
+            } else {
+                fs::remove_file(&entry.path)
+            };
+            match outcome {
+                Ok(_) => {
+                    self.tab_mut().reload();
+                    self.set_status(format!("Usunięto: {}", entry.name));
+                }
+                Err(e) => {
+                    self.set_status(format!("Błąd usuwania: {}", e));
+                }
             }
-            Err(e) => {
-                self.set_status(format!("Błąd usuwania: {}", e));
+        } else {
+            let mut ok_count = 0usize;
+            let mut err_count = 0usize;
+            for entry in &entries {
+                let outcome = if entry.is_dir {
+                    fs::remove_dir_all(&entry.path)
+                } else {
+                    fs::remove_file(&entry.path)
+                };
+                if outcome.is_ok() {
+                    ok_count += 1;
+                } else {
+                    err_count += 1;
+                }
+            }
+            self.tab_mut().reload();
+            if err_count == 0 {
+                self.set_status(format!("Usunięto elementów: {}", ok_count));
+            } else {
+                self.set_status(format!(
+                    "Usunięto: {} elementów (błędy: {})",
+                    ok_count, err_count
+                ));
             }
         }
     }
@@ -5317,7 +5589,6 @@ unsafe fn paint(app: &mut AppState, hdc: HDC) {
     let s40 = app.s(40);
     let s60 = app.s(60);
     let scroll_y = app.tabs[app.active_tab].scroll_y;
-    let selected_idx = app.tabs[app.active_tab].selected_idx;
     let active_tab = &app.tabs[app.active_tab];
     let icon_cache = &mut app.icon_cache;
     let real_cache_guard = app.real_icon_cache.lock().ok();
@@ -5398,7 +5669,7 @@ unsafe fn paint(app: &mut AppState, hdc: HDC) {
                     if ry + row_h > list_top {
                         let entry = &active_tab.filtered_entries[idx];
                         let rr = RECT::new(list_x + s6, ry + 1, w - s10, ry + row_h - 1);
-                        let is_sel = selected_idx == Some(idx);
+                        let is_sel = active_tab.is_selected(idx);
                         let is_hov = *hover == HitRegion::Row(idx);
                         if is_sel {
                             draw_round_rect(mem_dc, rr, s4, COL_SELECTED, Some(COL_SELECTED_BORDER));
@@ -5440,7 +5711,7 @@ unsafe fn paint(app: &mut AppState, hdc: HDC) {
                         // Columns — pre-formatted cached strings, Regular (400) weight
                         let is_cut = clipboard_ref
                             .as_ref()
-                            .map(|c| c.op == ClipboardOp::Cut && c.path == entry.path)
+                            .map(|c| c.op == ClipboardOp::Cut && c.contains_path(&entry.path))
                             .unwrap_or(false);
                         draw_text(
                             mem_dc,
@@ -5591,7 +5862,12 @@ unsafe fn paint(app: &mut AppState, hdc: HDC) {
     // ---------------- 6. Status Bar (#202020) ----------------
     draw_line(mem_dc, 0, content_bottom, w, content_bottom, COL_BORDER);
     fill_rect(mem_dc, RECT::new(0, content_bottom + 1, w, h), COL_SIDEBAR);
-    let st_left = status_text(app.tab().filtered_entries.len(), app.tab().selected_entry());
+    let sel_count = app.tab().selected_indices.len();
+    let st_left = if sel_count > 1 {
+        format!("Elementy: {} | Wybrano: {}", app.tab().filtered_entries.len(), sel_count)
+    } else {
+        status_text(app.tab().filtered_entries.len(), app.tab().selected_entry())
+    };
     draw_text(
         mem_dc,
         &st_left,
@@ -6108,15 +6384,27 @@ unsafe extern "system" fn wnd_proc(
                 if let Some((row_idx, sx, sy)) = app.drag_pending {
                     if (wparam & MK_LBUTTON) == 0 {
                         app.drag_pending = None;
+                        app.collapse_selection_on_up = None;
                     } else if (x - sx).abs() >= 6 || (y - sy).abs() >= 6 {
                         app.drag_pending = None;
+                        app.collapse_selection_on_up = None;
                         app.last_row_click = None;
-                        if let Some(path) = app
-                            .tab()
-                            .filtered_entries
-                            .get(row_idx)
-                            .map(|e| e.path.clone())
+                        let drag_paths: Vec<PathBuf> = if app.tab().is_selected(row_idx)
+                            && app.tab().selected_indices.len() > 1
                         {
+                            app.tab()
+                                .selected_entries()
+                                .into_iter()
+                                .map(|e| e.path.clone())
+                                .collect()
+                        } else {
+                            app.tab()
+                                .filtered_entries
+                                .get(row_idx)
+                                .map(|e| vec![e.path.clone()])
+                                .unwrap_or_default()
+                        };
+                        if !drag_paths.is_empty() {
                             if !app.ole_initialized {
                                 let hr_init = OleInitialize(null_mut());
                                 if hr_init >= 0 {
@@ -6124,7 +6412,7 @@ unsafe extern "system" fn wnd_proc(
                                 }
                             }
                             if app.ole_initialized {
-                                let (hr, effect) = start_drag_out(&[path]);
+                                let (hr, effect) = start_drag_out(&drag_paths);
                                 if hr == DRAGDROP_S_DROP && (effect & DROPEFFECT_MOVE) != 0 {
                                     app.tab_mut().reload();
                                     app.queue_real_icons_for_active_tab();
@@ -6154,6 +6442,10 @@ unsafe extern "system" fn wnd_proc(
             if !ptr.is_null() {
                 let app = &mut *ptr;
                 app.drag_pending = None;
+                if let Some(row_i) = app.collapse_selection_on_up.take() {
+                    app.tab_mut().select_only(row_i);
+                    app.repaint();
+                }
             }
             0
         }
@@ -6372,20 +6664,44 @@ unsafe extern "system" fn wnd_proc(
                     HitRegion::ColHeader(col) => app.cmd_toggle_sort(col),
                     HitRegion::Row(i) => {
                         app.focus = FocusTarget::FileList;
-                        app.tab_mut().selected_idx = Some(i);
-                        let now = std::time::Instant::now();
-                        let is_dbl = matches!(
-                            app.last_row_click,
-                            Some((prev, ts)) if prev == i && now.duration_since(ts).as_millis() <= 500
-                        );
-                        if is_dbl {
+                        let ctrl = GetKeyState(VK_CONTROL) < 0;
+                        let shift = GetKeyState(VK_SHIFT) < 0;
+                        if shift {
                             app.drag_pending = None;
+                            app.collapse_selection_on_up = None;
                             app.last_row_click = None;
-                            app.open_entry(i);
-                        } else {
-                            app.last_row_click = Some((i, now));
-                            app.drag_pending = Some((i, x, y));
+                            app.tab_mut().select_range(i);
                             app.repaint();
+                        } else if ctrl {
+                            app.drag_pending = None;
+                            app.collapse_selection_on_up = None;
+                            app.last_row_click = None;
+                            app.tab_mut().toggle_select(i);
+                            app.repaint();
+                        } else {
+                            let keep_multi = app.tab().is_selected(i)
+                                && app.tab().selected_indices.len() > 1;
+                            if keep_multi {
+                                app.collapse_selection_on_up = Some(i);
+                            } else {
+                                app.collapse_selection_on_up = None;
+                                app.tab_mut().select_only(i);
+                            }
+                            let now = std::time::Instant::now();
+                            let is_dbl = matches!(
+                                app.last_row_click,
+                                Some((prev, ts)) if prev == i && now.duration_since(ts).as_millis() <= 500
+                            );
+                            if is_dbl {
+                                app.drag_pending = None;
+                                app.collapse_selection_on_up = None;
+                                app.last_row_click = None;
+                                app.open_entry(i);
+                            } else {
+                                app.last_row_click = Some((i, now));
+                                app.drag_pending = Some((i, x, y));
+                                app.repaint();
+                            }
                         }
                     }
                     HitRegion::WinMin => {
@@ -6434,7 +6750,9 @@ unsafe extern "system" fn wnd_proc(
                 let target_idx = match app.hit_test_row(x, y) {
                     Some(i) => {
                         app.focus = FocusTarget::FileList;
-                        app.tab_mut().selected_idx = Some(i);
+                        if !app.tab().is_selected(i) {
+                            app.tab_mut().select_only(i);
+                        }
                         Some(i)
                     }
                     None => {
@@ -6544,10 +6862,16 @@ unsafe extern "system" fn wnd_proc(
                             app.repaint();
                             return 0;
                         }
-                        0x41 if app.focus != FocusTarget::FileList => {
-                            // Ctrl+A: select all in custom text input
-                            app.text_sel_all = true;
-                            app.repaint();
+                        0x41 => {
+                            // Ctrl+A
+                            if app.focus == FocusTarget::FileList {
+                                app.context_menu = None;
+                                app.tab_mut().select_all();
+                                app.repaint();
+                            } else {
+                                app.text_sel_all = true;
+                                app.repaint();
+                            }
                             return 0;
                         }
                         0x43 => {
@@ -6738,7 +7062,7 @@ unsafe extern "system" fn wnd_proc(
                             let tab = app.tab_mut();
                             if !tab.filtered_entries.is_empty() {
                                 let cur = tab.selected_idx.unwrap_or(0);
-                                tab.selected_idx = Some(cur.saturating_sub(1));
+                                tab.select_only(cur.saturating_sub(1));
                                 app.ensure_selected_visible();
                                 app.repaint();
                             }
@@ -6748,14 +7072,14 @@ unsafe extern "system" fn wnd_proc(
                             let len = tab.filtered_entries.len();
                             if len > 0 {
                                 let cur = tab.selected_idx.unwrap_or(0);
-                                tab.selected_idx = Some((cur + 1).min(len - 1));
+                                tab.select_only((cur + 1).min(len - 1));
                                 app.ensure_selected_visible();
                                 app.repaint();
                             }
                         }
                         VK_HOME => {
                             if !app.tab().filtered_entries.is_empty() {
-                                app.tab_mut().selected_idx = Some(0);
+                                app.tab_mut().select_only(0);
                                 app.ensure_selected_visible();
                                 app.repaint();
                             }
@@ -6763,7 +7087,7 @@ unsafe extern "system" fn wnd_proc(
                         VK_END => {
                             let len = app.tab().filtered_entries.len();
                             if len > 0 {
-                                app.tab_mut().selected_idx = Some(len - 1);
+                                app.tab_mut().select_only(len - 1);
                                 app.ensure_selected_visible();
                                 app.repaint();
                             }
@@ -6772,7 +7096,7 @@ unsafe extern "system" fn wnd_proc(
                             let tab = app.tab_mut();
                             if !tab.filtered_entries.is_empty() {
                                 let cur = tab.selected_idx.unwrap_or(0);
-                                tab.selected_idx = Some(cur.saturating_sub(10));
+                                tab.select_only(cur.saturating_sub(10));
                                 app.ensure_selected_visible();
                                 app.repaint();
                             }
@@ -6782,7 +7106,7 @@ unsafe extern "system" fn wnd_proc(
                             let len = tab.filtered_entries.len();
                             if len > 0 {
                                 let cur = tab.selected_idx.unwrap_or(0);
-                                tab.selected_idx = Some((cur + 10).min(len - 1));
+                                tab.select_only((cur + 10).min(len - 1));
                                 app.ensure_selected_visible();
                                 app.repaint();
                             }
@@ -7297,5 +7621,81 @@ mod tests {
         expected.push(0);
         assert_eq!(payload_u16, expected);
         assert_eq!(payload_u16[payload_u16.len() - 2..], [0, 0]);
+    }
+
+    fn make_test_tab(count: usize) -> TabState {
+        let filtered_entries: Vec<FileEntry> = (0..count)
+            .map(|i| mk_entry(&format!("file_{i}.txt"), false, i as u64, 0, 2026, 1, 1))
+            .collect();
+        TabState {
+            path: PathBuf::from(r"C:\Test"),
+            is_home: false,
+            history: vec![PathBuf::from(r"C:\Test")],
+            history_pos: 0,
+            entries: filtered_entries.clone(),
+            filtered_entries,
+            rows: Vec::new(),
+            selected_idx: None,
+            selected_indices: std::collections::BTreeSet::new(),
+            selection_anchor: None,
+            scroll_y: 0,
+            search: String::new(),
+            sort_col: SortCol::Name,
+            sort_asc: true,
+            load_error: None,
+        }
+    }
+
+    #[test]
+    fn test_multi_select_operations() {
+        let mut tab = make_test_tab(6);
+
+        // select_only
+        tab.select_only(2);
+        assert_eq!(tab.selected_idx, Some(2));
+        assert_eq!(tab.selection_anchor, Some(2));
+        assert_eq!(tab.selected_indices.iter().copied().collect::<Vec<_>>(), vec![2]);
+        assert!(tab.is_selected(2));
+        assert!(!tab.is_selected(1));
+
+        // toggle_select adds & removes
+        tab.toggle_select(4);
+        assert_eq!(tab.selected_indices.iter().copied().collect::<Vec<_>>(), vec![2, 4]);
+        assert_eq!(tab.selected_idx, Some(4));
+        assert_eq!(tab.selection_anchor, Some(4));
+        tab.toggle_select(2);
+        assert_eq!(tab.selected_indices.iter().copied().collect::<Vec<_>>(), vec![4]);
+        assert!(tab.is_selected(4));
+        assert!(!tab.is_selected(2));
+
+        // select_range top-to-bottom (anchor stays at 1)
+        tab.select_only(1);
+        tab.select_range(4);
+        assert_eq!(tab.selected_indices.iter().copied().collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+        assert_eq!(tab.selected_idx, Some(4));
+        assert_eq!(tab.selection_anchor, Some(1));
+
+        // select_range bottom-to-top (anchor stays at 4)
+        tab.select_only(4);
+        tab.select_range(1);
+        assert_eq!(tab.selected_indices.iter().copied().collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+        assert_eq!(tab.selected_idx, Some(1));
+        assert_eq!(tab.selection_anchor, Some(4));
+
+        // selected_entries returns items in ascending order
+        let names: Vec<&str> = tab.selected_entries().iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["file_1.txt", "file_2.txt", "file_3.txt", "file_4.txt"]);
+
+        // select_all
+        tab.select_all();
+        assert_eq!(tab.selected_indices.iter().copied().collect::<Vec<_>>(), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(tab.selected_entries().len(), 6);
+
+        // clear_selection
+        tab.clear_selection();
+        assert!(tab.selected_indices.is_empty());
+        assert_eq!(tab.selected_idx, None);
+        assert_eq!(tab.selection_anchor, None);
+        assert!(tab.selected_entries().is_empty());
     }
 }
