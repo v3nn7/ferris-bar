@@ -100,17 +100,23 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                 }
             }
 
-            // Unquoted backslash escape.
+            // Unquoted backslash: preserve Windows path separators (e.g. .\target\release\rbs.exe).
             '\\' => match chars.next() {
                 Some('\n') => {
                     // Line continuation outside quotes.
                 }
-                Some(esc) => {
+                Some(esc @ (' ' | '\t' | '"' | '\'' | '\\' | '|' | '&' | ';' | '<' | '>' | '$' | '(' | ')' | '`')) => {
                     in_word = true;
                     current.push(esc);
                 }
+                Some(other) => {
+                    in_word = true;
+                    current.push('\\');
+                    current.push(other);
+                }
                 None => {
-                    return Err("trailing backslash".to_string());
+                    in_word = true;
+                    current.push('\\');
                 }
             },
 
@@ -364,6 +370,10 @@ mod tests {
         assert!(tokenize("'unclosed").is_err());
         assert!(tokenize("\"unclosed").is_err());
         assert!(tokenize("\"trailing\\").is_err());
-        assert!(tokenize("trailing\\").is_err());
+        assert_eq!(tokenize("trailing\\"), Ok(vec![w("trailing\\")]));
+        assert_eq!(
+            tokenize(r".\target\release\rbs.exe"),
+            Ok(vec![w(r".\target\release\rbs.exe")])
+        );
     }
 }
