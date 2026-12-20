@@ -103,61 +103,6 @@
     }
     .btn-ghost:hover { background: rgba(255,255,255,0.09); border-color: rgba(255,255,255,0.18); }
 
-    /* Interactive Desktop Preview Mockup */
-    .mockup {
-      margin: 46px auto 0; max-width: 960px; border-radius: 18px; overflow: hidden;
-      border: 1px solid rgba(255,255,255,0.12);
-      box-shadow: 0 32px 90px rgba(0,0,0,0.65), 0 0 0 1px rgba(224,90,43,0.12);
-      background: linear-gradient(155deg, #132c33 0%, #0d3b3f 42%, #2b3a2e 78%, #1a2127 100%);
-      position: relative;
-    }
-    .mock-tabs {
-      display: flex; gap: 6px; padding: 12px 14px; background: rgba(14,16,20,0.55);
-      border-bottom: 1px solid rgba(255,255,255,0.08); backdrop-filter: blur(12px);
-    }
-    .mock-tab {
-      background: transparent; border: 1px solid transparent; color: var(--muted);
-      padding: 6px 12px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer;
-    }
-    .mock-tab.active { background: rgba(255,255,255,0.1); color: #fff; border-color: rgba(255,255,255,0.1); }
-    .mock-stage { padding: 26px; min-height: 290px; display: flex; align-items: center; justify-content: center; }
-    .mock-win {
-      width: 100%; max-width: 720px; border-radius: 12px; overflow: hidden;
-      background: rgba(25,25,25,0.92); border: 1px solid #333;
-      box-shadow: 0 20px 60px rgba(0,0,0,0.55); backdrop-filter: blur(16px);
-    }
-    .mock-titlebar {
-      display: flex; align-items: center; justify-content: space-between;
-      padding: 10px 14px; background: #202020; border-bottom: 1px solid #2e2e2e; font-size: 12px; color: #ddd;
-    }
-    .mock-dots { display: flex; gap: 8px; color: #888; font-size: 11px; }
-    .mock-body { padding: 18px; display: grid; gap: 10px; }
-    .mock-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
-    .mock-tile {
-      background: #252525; border: 1px solid #333; border-radius: 8px; padding: 14px 10px;
-      text-align: center; font-size: 12px; color: #e2e2e2;
-    }
-    .mock-tile b { display: block; font-size: 18px; margin-bottom: 4px; }
-    .mock-row {
-      display: flex; justify-content: space-between; align-items: center;
-      padding: 10px 12px; background: #222; border: 1px solid #2f2f2f; border-radius: 8px; font-size: 12px;
-    }
-    .mock-bar-wrap { height: 6px; width: 120px; background: #141414; border-radius: 99px; overflow: hidden; }
-    .mock-bar-fill { height: 100%; background: var(--accent); border-radius: 99px; }
-    .mock-taskbar {
-      display: flex; align-items: center; justify-content: space-between;
-      padding: 7px 14px; background: rgba(24,24,24,0.92); border-top: 1px solid #333;
-      font-size: 12px;
-    }
-    .tb-icons { display: flex; gap: 10px; align-items: center; }
-    .tb-ic {
-      width: 30px; height: 30px; border-radius: 7px; display: grid; place-items: center;
-      background: rgba(255,255,255,0.06); transition: transform .15s, background .15s;
-    }
-    .tb-ic:hover { transform: translateY(-4px) scale(1.18); background: rgba(255,255,255,0.14); }
-    .tb-ic.active { background: rgba(255,255,255,0.12); box-shadow: inset 0 -2px 0 var(--accent); }
-    .tb-tray { color: #bbb; font-variant-numeric: tabular-nums; font-size: 11px; text-align: right; line-height: 1.25; }
-
     /* Bento stats */
     .bento {
       display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin: 56px 0;
@@ -226,23 +171,29 @@
     }
     footer a { color: var(--text); text-decoration: none; }
     /* Real screenshots gallery */
-    .shots-grid { display: grid; grid-template-columns: 1.5fr 1fr; gap: 14px; align-items: start; }
-    .shots-right { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
-    .shot { padding: 12px; overflow: hidden; cursor: zoom-in; }
-    .shot img { width: 100%; height: auto; display: block; border-radius: 10px; border: 1px solid rgba(255,255,255,.06); transition: transform .35s ease; }
-    .shot:hover img { transform: scale(1.02); }
+    .shots-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+    .shot { padding: 12px; overflow: hidden; cursor: zoom-in; display: flex; flex-direction: column; }
+    .shot-hero { grid-column: 1 / -1; }
+    .shot-frame {
+      flex: 1; display: flex; align-items: center; justify-content: center;
+      background: #121418; border-radius: 10px; border: 1px solid rgba(255,255,255,.06);
+      overflow: hidden;
+    }
+    .shot-grid-item .shot-frame { height: 340px; padding: 10px; }
+    .shot img { max-width: 100%; max-height: 100%; width: auto; height: auto; display: block; border-radius: 8px; transition: transform .35s ease; }
+    .shot-hero img { width: 100%; height: auto; border-radius: 10px; }
+    .shot:hover img { transform: scale(1.018); }
     .shot-cap { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; padding: 0 2px; font-size: 12px; color: var(--muted); }
     .shot-cap code { color: #ff9c75; font-family: var(--mono); font-size: 12px; }
-    .shot-wide { grid-column: 1 / -1; }
     .lightbox { position: fixed; inset: 0; background: rgba(0,0,0,.85); backdrop-filter: blur(10px); display: none; align-items: center; justify-content: center; z-index: 200; padding: 24px; cursor: zoom-out; }
     .lightbox.open { display: flex; }
     .lightbox img { max-width: 92vw; max-height: 90vh; border-radius: 14px; border: 1px solid rgba(255,255,255,.12); box-shadow: 0 30px 90px rgba(0,0,0,.7); }
 
     @media (max-width: 820px) {
       .bento { grid-template-columns: repeat(2, 1fr); }
-      .shots-grid, .shots-right { grid-template-columns: 1fr; }
+      .shots-grid { grid-template-columns: 1fr; }
+      .shot-grid-item .shot-frame { height: auto; }
       .b-row { grid-template-columns: 140px 1fr 72px; }
-      .mock-grid { grid-template-columns: repeat(2, 1fr); }
       .nav-links a { display: none; }
     }
   </style>
@@ -270,28 +221,6 @@
         <a class="btn btn-primary" href="https://github.com/v3nn7/ferris-bar/releases" data-en="Download NSIS Installer (1.75 MB)" data-pl="Pobierz instalator NSIS (1.75 MB)">Download NSIS Installer (1.75 MB)</a>
         <a class="btn btn-ghost" href="https://github.com/v3nn7/ferris-bar" data-en="Star on GitHub" data-pl="Zobacz kod na GitHubie">Star on GitHub</a>
       </div>
-
-      <div class="mockup">
-        <div class="mock-tabs">
-          <button class="mock-tab active" data-tab="files">ferris-files.exe</button>
-          <button class="mock-tab" data-tab="settings">ferris-settings.exe</button>
-          <button class="mock-tab" data-tab="taskmgr">ferris-taskmgr.exe</button>
-        </div>
-        <div class="mock-stage">
-          <div class="mock-win" id="mockWin"></div>
-        </div>
-        <div class="mock-taskbar">
-          <div class="tb-icons">
-            <div class="tb-ic">🦀</div>
-            <div class="tb-ic active">📁</div>
-            <div class="tb-ic">🌐</div>
-            <div class="tb-ic">💬</div>
-            <div class="tb-ic">🎵</div>
-            <div class="tb-ic">⚙️</div>
-          </div>
-          <div class="tb-tray">^ &nbsp; ☁ 6°C &nbsp; 🔊 100% &nbsp; 01:30</div>
-        </div>
-      </div>
     </header>
 
     <div class="bento">
@@ -307,23 +236,29 @@
         <div class="sec-sub" data-en="Captured live on Windows 11 x64 — personal info blurred" data-pl="Złapane na żywo na Windows 11 x64 — wrażliwe dane zamazane">Captured live on Windows 11 x64 — personal info blurred</div>
       </div>
       <div class="shots-grid">
-        <div class="card shot" data-full="assets/ferris-files.png">
-          <img src="assets/ferris-files.png" alt="ferris-files.exe dark explorer" loading="lazy">
-          <div class="shot-cap"><code>ferris-files.exe</code><span>5.8 MB Private · FindFirstFileExW</span></div>
+        <div class="card shot shot-hero" data-full="assets/ferris-files.png">
+          <div class="shot-frame">
+            <img src="assets/ferris-files.png" alt="ferris-files.exe dark explorer" loading="lazy">
+          </div>
+          <div class="shot-cap"><code>ferris-files.exe</code><span>5.8 MB Private · FindFirstFileExW · 8.90 ms System32</span></div>
         </div>
-        <div class="shots-right">
-          <div class="card shot shot-wide" data-full="assets/ferris-launcher.png">
+        <div class="card shot shot-grid-item" data-full="assets/ferris-launcher.png">
+          <div class="shot-frame">
             <img src="assets/ferris-launcher.png" alt="ferris-launcher.exe start menu" loading="lazy">
-            <div class="shot-cap"><code>ferris-launcher.exe</code><span>5.7 MB Private · STA Icons</span></div>
           </div>
-          <div class="card shot" data-full="assets/ferris-network.png">
+          <div class="shot-cap"><code>ferris-launcher.exe</code><span>5.7 MB · STA Icons</span></div>
+        </div>
+        <div class="card shot shot-grid-item" data-full="assets/ferris-network.png">
+          <div class="shot-frame">
             <img src="assets/ferris-network.png" alt="ferris-network.exe popup" loading="lazy">
-            <div class="shot-cap"><code>ferris-network.exe</code><span>2.1 MB</span></div>
           </div>
-          <div class="card shot" data-full="assets/ferris-weather.png">
+          <div class="shot-cap"><code>ferris-network.exe</code><span>2.1 MB Private</span></div>
+        </div>
+        <div class="card shot shot-grid-item" data-full="assets/ferris-weather.png">
+          <div class="shot-frame">
             <img src="assets/ferris-weather.png" alt="ferris-weather.exe popup" loading="lazy">
-            <div class="shot-cap"><code>ferris-weather.exe</code><span>2.1 MB</span></div>
           </div>
+          <div class="shot-cap"><code>ferris-weather.exe</code><span>2.1 MB Private</span></div>
         </div>
       </div>
     </section>
@@ -398,47 +333,6 @@
         const r = c.getBoundingClientRect();
         c.style.setProperty('--mx', (e.clientX - r.left) + 'px');
         c.style.setProperty('--my', (e.clientY - r.top) + 'px');
-      });
-    });
-
-    // Interactive mockup previews
-    const views = {
-      files: `
-        <div class="mock-titlebar"><span>📁 Strona główna</span><span class="mock-dots">— □ ×</span></div>
-        <div class="mock-body">
-          <div class="mock-grid">
-            <div class="mock-tile"><b>🖥</b>Pulpit</div>
-            <div class="mock-tile"><b>⬇️</b>Pobrane</div>
-            <div class="mock-tile"><b>📄</b>Dokumenty</div>
-            <div class="mock-tile"><b>🖼️</b>Obrazy</div>
-          </div>
-          <div class="mock-row"><span><b>Dysk lokalny (C:)</b> · 718,9 GB free of 952,8 GB</span><div class="mock-bar-wrap"><div class="mock-bar-fill" style="width:24%"></div></div></div>
-          <div class="mock-row"><span>ferris-files.exe · FindFirstFileExW</span><span style="color:#3fb950">8.90 ms · 5.8 MB</span></div>
-        </div>`,
-      settings: `
-        <div class="mock-titlebar"><span>⚙️ Ustawienia — FerrisShell</span><span class="mock-dots">— □ ×</span></div>
-        <div class="mock-body">
-          <div class="mock-row"><span><b>WORKSTATION-01</b> · Windows 11 Pro · Ryzen 5 3600</span><span style="color:#ff9c75">MPL-2.0</span></div>
-          <div class="mock-row"><span>Pamięć RAM</span><div class="mock-bar-wrap"><div class="mock-bar-fill" style="width:62%"></div></div></div>
-          <div class="mock-row"><span>Dźwięk · Wyjście</span><span>100%</span></div>
-          <div class="mock-row"><span>Telemetria Microsoftu</span><span style="color:#3fb950">Wyłączona</span></div>
-        </div>`,
-      taskmgr: `
-        <div class="mock-titlebar"><span>📊 Ferris Task Manager</span><span class="mock-dots">— □ ×</span></div>
-        <div class="mock-body">
-          <div class="mock-row"><span>ferris-bar.exe</span><span style="color:#3fb950">4.30 MB</span></div>
-          <div class="mock-row"><span>ferris-secbar.exe</span><span style="color:#3fb950">1.67 MB</span></div>
-          <div class="mock-row"><span>ferris-watchdog.exe</span><span style="color:#3fb950">0.85 MB</span></div>
-          <div class="mock-row"><span>Launch time (vs Windows taskmgr)</span><span style="color:#ff9c75">45–65 ms (3.7× faster)</span></div>
-        </div>`
-    };
-    const mockWin = document.getElementById('mockWin');
-    mockWin.innerHTML = views.files;
-    document.querySelectorAll('.mock-tab').forEach(b => {
-      b.addEventListener('click', () => {
-        document.querySelectorAll('.mock-tab').forEach(x => x.classList.remove('active'));
-        b.classList.add('active');
-        mockWin.innerHTML = views[b.dataset.tab];
       });
     });
 
